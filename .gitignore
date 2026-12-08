@@ -1,0 +1,16 @@
+# build artifacts
+/target
+
+# machine-local build config (contains absolute paths)
+/.cargo
+
+# logs and screenshots
+*.log
+*.png
+
+# never commit session/cookie files
+cookies*.txt
+*_offline-copy-report.txt
+
+# vault mirrors belong elsewhere, never in this repo
+/vault*
