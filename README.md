@@ -92,9 +92,3 @@ output folder has one obvious entry point.
 - Content behind expiring sessions: re-run while your session is valid.
 - Respect copyright: mirror only content you have legitimate access to, and
   keep copies for personal use.
-
-## Validated against
-
-The Rebel Trader Vault (token entry, cookie-gated pages, 37 pages, 330 assets,
-18 Vimeo embeds, 100 chart images, PDFs/ZIP/TXT) — result matched the
-hand-built reference mirror link-for-link.
