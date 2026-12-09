@@ -23,6 +23,12 @@ pub enum Event {
         assets: usize,
         bytes: u64,
     },
+    /// Cookie capture succeeded; header is "k=v; k2=v2"
+    Cookies { header: String, names: usize },
+    /// Cookie capture ended (Err = nothing captured)
+    CaptureDone(Result<String, String>),
+    /// Direct video download ended; Ok = finished file path
+    DownloadDone(Result<String, String>),
     /// Final human-readable summary (also on error, as Err)
     Finished(Result<String, String>),
 }

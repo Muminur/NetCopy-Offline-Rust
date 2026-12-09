@@ -1,3 +1,4 @@
+mod capture;
 mod crawler;
 mod gui;
 mod icon;
@@ -123,6 +124,9 @@ async fn cli_run() -> Result<()> {
                     crawler::Event::Line(s) => println!("{s}"),
                     crawler::Event::Phase(p) => println!("--- {p} ---"),
                     crawler::Event::Progress { .. } => {}
+                    crawler::Event::Cookies { .. } => {}
+                    crawler::Event::CaptureDone(_) => {}
+                    crawler::Event::DownloadDone(_) => {}
                     crawler::Event::Finished(text) => match text {
                         Ok(t) => {
                             println!();

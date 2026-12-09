@@ -234,19 +234,56 @@ pub fn neon_button(ui: &mut Ui, label: &str, accent: Color32, enabled: bool) -> 
     resp
 }
 
-/// Indeterminate sweeping progress bar.
-pub fn neon_progress(ui: &mut Ui, accent: Color32) {
+/// Tab selector: filled glow when active, quiet outline otherwise.
+pub fn neon_tab(ui: &mut Ui, label: &str, active: bool) -> egui::Response {
+    let font = FontId::new(12.5, FontFamily::Name(FONT_HEAD.into()));
+    let text_color = if active { CYAN } else { TEXT_WEAK };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, text_color);
+    let size = galley.size() + Vec2::new(22.0, 11.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let p = ui.painter();
+    if active {
+        p.rect_filled(rect, 3.0, Color32::from_rgba_unmultiplied(0, 229, 255, 30));
+        neon_rect(p, rect, CYAN, 3.0);
+    } else if resp.hovered() {
+        p.rect_filled(rect, 3.0, Color32::from_rgba_unmultiplied(0, 229, 255, 10));
+        neon_rect(p, rect, CYAN_DIM, 3.0);
+    } else {
+        p.rect_stroke(rect, 3.0, Stroke::new(1.0, PANEL_BORDER));
+    }
+    p.galley(rect.center() - galley.size() * 0.5, galley, text_color);
+    resp
+}
+
+/// Neon progress bar: determinate when a percent is known, sweeping otherwise.
+pub fn neon_progress(ui: &mut Ui, accent: Color32, percent: Option<f32>) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 6.0), Sense::hover());
     let p = ui.painter();
     p.rect_filled(rect, 3.0, Color32::from_rgb(10, 14, 28));
-    let t = ((ui.input(|i| i.time) % 1.8) / 1.8) as f32;
-    let bar_w = rect.width() * 0.30;
-    let x = t * (rect.width() + bar_w) - bar_w;
-    let left = (rect.left() + x.max(0.0)).min(rect.right());
-    let right = (rect.left() + x + bar_w).max(rect.left()).min(rect.right());
-    if right > left {
-        let sweep = Rect::from_min_max(egui::pos2(left, rect.top()), egui::pos2(right, rect.bottom()));
-        p.rect_filled(sweep, 3.0, accent);
+    if let Some(pct) = percent {
+        let frac = (pct / 100.0).clamp(0.0, 1.0);
+        let fill = Rect::from_min_max(
+            rect.left_top(),
+            egui::pos2(rect.left() + rect.width() * frac, rect.bottom()),
+        );
+        if fill.width() > 1.0 {
+            p.rect_filled(fill, 3.0, accent);
+        }
+    } else {
+        let t = ((ui.input(|i| i.time) % 1.8) / 1.8) as f32;
+        let bar_w = rect.width() * 0.30;
+        let x = t * (rect.width() + bar_w) - bar_w;
+        let left = (rect.left() + x.max(0.0)).min(rect.right());
+        let right = (rect.left() + x + bar_w).max(rect.left()).min(rect.right());
+        if right > left {
+            let sweep = Rect::from_min_max(
+                egui::pos2(left, rect.top()),
+                egui::pos2(right, rect.bottom()),
+            );
+            p.rect_filled(sweep, 3.0, accent);
+        }
     }
     neon_rect(p, rect, accent.gamma_multiply(0.55), 3.0);
 }
@@ -259,8 +296,12 @@ pub fn log_color(line: &str) -> Color32 {
         VIOLET.gamma_multiply(0.85)
     } else if line.starts_with("FAIL") || line.starts_with("ERROR") {
         RED
-    } else if line.starts_with("VIDEO") {
+    } else if line.starts_with("VIDEO") || line.starts_with("[download]") {
         AMBER
+    } else if line.starts_with("[Merger]") || line.starts_with("[ExtractAudio]") {
+        VIOLET
+    } else if line.starts_with("saved:") {
+        LIME
     } else if line.starts_with("CANCELLED") {
         MAGENTA
     } else if line.starts_with("---") {

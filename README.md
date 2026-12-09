@@ -13,10 +13,26 @@ Run the exe with no arguments (or double-click it):
 offline-copy.exe
 ```
 
-A window opens with the entry URL, output folder, cookie field, video options
-and a live progress log with page/asset/byte counters, plus a Cancel button.
-The same engine runs behind it — the finished copy opens from the output
-folder's `index.html`.
+The window has three tabs:
+
+- **MIRROR** — the full site mirroring flow: entry URL, output folder, cookies,
+  video-embed grab, advanced options, live progress and a RUN REPORT.
+- **DOWNLOAD** — dedicated video downloader for YouTube, Vimeo, Twitter/X,
+  TikTok and 1000+ more platforms (powered by yt-dlp): pick a quality
+  (1080p / best / MP3 audio-only), a folder and press DOWNLOAD.
+- **HELP** — live system status (yt-dlp / ffmpeg detection with install
+  steps), the full supported-platforms list, and step-by-step guides.
+
+A shared neon log tracks every operation; Cancel/Abort is always available.
+The finished mirror opens from the output folder's `index.html`.
+
+## Logging in (cookie capture)
+
+Instead of pasting cookies by hand, click **LOGIN+CAPTURE**: the app opens an
+isolated incognito browser window (Chrome or Edge — no extensions, no sync, no
+sign-in) on the site, you log in normally, then press **DONE**. The session
+cookies — including HttpOnly ones — are pulled straight from the browser into
+the COOKIES field, ready for the crawl.
 
 ## Build
 
