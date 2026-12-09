@@ -14,7 +14,9 @@ percent-encoding = "2"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip"] }
 rfd = "0.14"
+serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "fs"] }
+tungstenite = { version = "0.21", default-features = false, features = ["handshake"] }
 url = "2"
 
 [build-dependencies]

@@ -11,8 +11,15 @@ use crate::theme;
 
 const MAX_LOG_LINES: usize = 4000;
 
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Mirror,
+    Download,
+    Help,
+}
+
 pub struct App {
-    // form
+    // mirror form
     url: String,
     output: String,
     cookie: String,
@@ -31,9 +38,24 @@ pub struct App {
     ffmpeg: String,
     show_advanced: bool,
 
+    // downloader form
+    dl_url: String,
+    dl_dir: String,
+    dl_quality: usize, // 0 = best, 1 = 1080p, 2 = mp3
+    dl_running: bool,
+    dl_stop: Arc<AtomicBool>,
+    dl_percent: Option<f32>,
+    dl_result: Option<String>,
+
+    // shared
+    tab: Tab,
+    detection: Option<(bool, bool)>, // (yt-dlp, ffmpeg)
+
     // run state
     running: bool,
     stop: Arc<AtomicBool>,
+    capturing: bool,
+    capture_stop: Arc<AtomicBool>,
     rx: Option<std::sync::mpsc::Receiver<Event>>,
     log: Vec<String>,
     pages: usize,
@@ -46,6 +68,10 @@ pub struct App {
 
 impl Default for App {
     fn default() -> Self {
+        let detection = Some((
+            crate::videos::find_ytdlp_sync().is_some(),
+            crate::videos::find_ffmpeg_sync().is_some(),
+        ));
         Self {
             url: String::new(),
             output: String::new(),
@@ -64,8 +90,22 @@ impl Default for App {
             max_videos: String::new(),
             ffmpeg: String::new(),
             show_advanced: false,
+
+            dl_url: String::new(),
+            dl_dir: String::new(),
+            dl_quality: 1,
+            dl_running: false,
+            dl_stop: Arc::new(AtomicBool::new(false)),
+            dl_percent: None,
+            dl_result: None,
+
+            tab: Tab::Mirror,
+            detection,
+
             running: false,
             stop: Arc::new(AtomicBool::new(false)),
+            capturing: false,
+            capture_stop: Arc::new(AtomicBool::new(false)),
             rx: None,
             log: Vec::new(),
             pages: 0,
@@ -85,6 +125,17 @@ fn split_list(s: &str) -> Vec<String> {
         .collect()
 }
 
+/// "[download]  45.2% of ..." -> 45.2
+fn parse_download_percent(line: &str) -> Option<f32> {
+    let rest = line.strip_prefix("[download]")?;
+    for tok in rest.split_whitespace() {
+        if let Some(pct) = tok.strip_suffix('%') {
+            return pct.parse::<f32>().ok();
+        }
+    }
+    None
+}
+
 impl App {
     fn push_log(&mut self, line: String) {
         self.log.push(line);
@@ -94,12 +145,16 @@ impl App {
         }
     }
 
+    fn busy(&self) -> bool {
+        self.running || self.capturing || self.dl_running
+    }
+
     fn build_params(&self) -> Result<Params, String> {
         if self.url.trim().is_empty() {
             return Err("Enter an entry URL first.".into());
         }
-        if self.running {
-            return Err("A run is already in progress.".into());
+        if self.busy() {
+            return Err("Another operation is still running.".into());
         }
         Ok(Params {
             url: self.url.trim().to_string(),
@@ -136,6 +191,42 @@ impl App {
             },
             quiet: true,
         })
+    }
+
+    /// Spawn the browser-based login/cookie-capture flow.
+    fn start_capture(&mut self) {
+        if self.capturing || self.busy() {
+            return;
+        }
+        if self.url.trim().is_empty() {
+            self.error = Some("Enter the site URL first, then capture cookies.".into());
+            return;
+        }
+        self.capturing = true;
+        self.capture_stop = Arc::new(AtomicBool::new(false));
+        let stop = self.capture_stop.clone();
+        let (tx, rx) = std::sync::mpsc::channel::<Event>();
+        self.rx = Some(rx);
+        let url = self.url.trim().to_string();
+
+        std::thread::spawn(move || {
+            let tx_b = tx.clone();
+            let inner = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                crate::capture::capture(url, &tx_b, stop)
+            }));
+            let result = match inner {
+                Ok(r) => r,
+                Err(p) => Err(anyhow::anyhow!("capture worker panicked: {p:?}")),
+            };
+            match result {
+                Ok(header) => {
+                    let _ = tx.send(Event::CaptureDone(Ok(header)));
+                }
+                Err(e) => {
+                    let _ = tx.send(Event::CaptureDone(Err(format!("{e:#}"))));
+                }
+            }
+        });
     }
 
     fn start(&mut self) {
@@ -185,6 +276,74 @@ impl App {
             }
         });
     }
+
+    /// Dedicated single-video download (YouTube/Vimeo/any yt-dlp site).
+    fn start_download(&mut self) {
+        if self.busy() {
+            return;
+        }
+        let url = self.dl_url.trim().to_string();
+        if url.is_empty() {
+            self.error = Some("Paste a video link first.".into());
+            return;
+        }
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            self.error = Some("The link must start with http:// or https://".into());
+            return;
+        }
+        let out_dir = if self.dl_dir.trim().is_empty() {
+            PathBuf::from("downloads")
+        } else {
+            PathBuf::from(self.dl_dir.trim())
+        };
+        let max_height = match self.dl_quality {
+            0 => None,
+            2 => None,
+            _ => Some(1080),
+        };
+        let audio_only = self.dl_quality == 2;
+        let ffmpeg = if self.ffmpeg.trim().is_empty() {
+            None
+        } else {
+            Some(self.ffmpeg.trim().to_string())
+        };
+
+        self.error = None;
+        self.dl_result = None;
+        self.dl_percent = None;
+        self.dl_running = true;
+        self.dl_stop = Arc::new(AtomicBool::new(false));
+        let stop = self.dl_stop.clone();
+        let (tx, rx) = std::sync::mpsc::channel::<Event>();
+        self.rx = Some(rx);
+
+        std::thread::spawn(move || {
+            let inner = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::videos::download_direct(
+                    &url,
+                    &out_dir,
+                    max_height,
+                    audio_only,
+                    ffmpeg,
+                    &Some(tx.clone()),
+                    true,
+                    &stop,
+                )
+            }));
+            let result = match inner {
+                Ok(r) => r,
+                Err(p) => Err(anyhow::anyhow!("download worker panicked: {p:?}")),
+            };
+            match result {
+                Ok(path) => {
+                    let _ = tx.send(Event::DownloadDone(Ok(path.to_string_lossy().to_string())));
+                }
+                Err(e) => {
+                    let _ = tx.send(Event::DownloadDone(Err(format!("{e:#}"))));
+                }
+            }
+        });
+    }
 }
 
 // ---------------------------------------------------------------- view
@@ -203,10 +362,17 @@ impl eframe::App for App {
                 }
             }
         }
-        let mut done = false;
+        let mut mirror_done = false;
+        let mut capture_done = false;
+        let mut dl_done = false;
         for ev in events {
             match ev {
-                Event::Line(line) => self.push_log(line),
+                Event::Line(line) => {
+                    if line.starts_with("[download]") {
+                        self.dl_percent = parse_download_percent(&line);
+                    }
+                    self.push_log(line);
+                }
                 Event::Phase(p) => {
                     self.phase = p.to_string();
                     self.push_log(format!("--- {p} ---"));
@@ -216,8 +382,33 @@ impl eframe::App for App {
                     self.assets = assets;
                     self.bytes = bytes;
                 }
+                Event::Cookies { header, names } => {
+                    self.cookie = header;
+                    self.push_log(format!("captured {names} cookie(s) -> COOKIES field updated"));
+                }
+                Event::CaptureDone(result) => {
+                    capture_done = true;
+                    if let Err(e) = result {
+                        self.push_log(format!("ERROR {e}"));
+                        self.error = Some(e);
+                    }
+                }
+                Event::DownloadDone(result) => {
+                    dl_done = true;
+                    self.dl_percent = None;
+                    match result {
+                        Ok(p) => {
+                            self.dl_result = Some(p.clone());
+                            self.push_log(format!("saved: {p}"));
+                        }
+                        Err(e) => {
+                            self.push_log(format!("ERROR {e}"));
+                            self.dl_result = Some(format!("FAILED: {e}"));
+                        }
+                    }
+                }
                 Event::Finished(text) => {
-                    done = true;
+                    mirror_done = true;
                     match text {
                         Ok(t) => {
                             self.push_log("==== done ====".into());
@@ -231,215 +422,570 @@ impl eframe::App for App {
                 }
             }
         }
-        if done {
+        if mirror_done {
             self.running = false;
             self.rx = None;
         }
-        if self.running {
+        if capture_done {
+            self.capturing = false;
+            self.rx = None;
+        }
+        if dl_done {
+            self.dl_running = false;
+            self.dl_percent = None;
+            self.rx = None;
+        }
+        if self.busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(60));
         }
 
         // top banner
-        egui::TopBottomPanel::top("banner").frame(egui::Frame::none().fill(theme::PANEL)).show(ctx, |ui| {
-            paint_banner(ui);
-        });
+        egui::TopBottomPanel::top("banner")
+            .frame(egui::Frame::none().fill(theme::PANEL))
+            .show(ctx, |ui| {
+                paint_banner(ui);
+            });
 
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(theme::BG).inner_margin(12.0))
             .show(ctx, |ui| {
                 theme::paint_backdrop(ui);
 
-                // ---- form ----
+                // ---- tab bar ----
                 ui.horizontal(|ui| {
-                    ui.add_sized([92.0, 18.0], egui::Label::new(RichText::new("TARGET URL").color(theme::CYAN_DIM)));
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.url)
-                            .hint_text("https://example.com/api/vault/enter?t=...")
-                            .desired_width(ui.available_width() - 8.0)
-                            .font(egui::TextStyle::Monospace),
-                    );
-                    if !self.running && resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        self.start();
+                    ui.add_space(4.0);
+                    if theme::neon_tab(ui, "MIRROR", self.tab == Tab::Mirror).clicked() {
+                        self.tab = Tab::Mirror;
+                    }
+                    if theme::neon_tab(ui, "DOWNLOAD", self.tab == Tab::Download).clicked() {
+                        self.tab = Tab::Download;
+                    }
+                    if theme::neon_tab(ui, "HELP", self.tab == Tab::Help).clicked() {
+                        self.tab = Tab::Help;
                     }
                 });
-                ui.horizontal(|ui| {
-                    ui.add_sized([92.0, 18.0], egui::Label::new(RichText::new("OUTPUT DIR").color(theme::CYAN_DIM)));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.output)
-                            .hint_text("default: ./offline-<host>")
-                            .desired_width(ui.available_width() - 110.0)
-                            .font(egui::TextStyle::Monospace),
-                    );
-                    if ui.add_enabled(!self.running, egui::Button::new("Browse...")).clicked() {
-                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                            self.output = dir.to_string_lossy().to_string();
-                        }
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.add_sized([92.0, 18.0], egui::Label::new(RichText::new("COOKIES").color(theme::CYAN_DIM)));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.cookie)
-                            .hint_text("name=value; name2=value2   (token links usually need none)")
-                            .desired_width(ui.available_width() - 8.0)
-                            .font(egui::TextStyle::Monospace),
-                    );
-                });
+                ui.add_space(6.0);
 
-                ui.add_space(2.0);
-                ui.checkbox(
-                    &mut self.with_videos,
-                    RichText::new("grab Vimeo/YouTube embeds as local MP4s").color(theme::TEXT),
-                );
-                if self.with_videos {
-                    ui.horizontal(|ui| {
-                        ui.add_space(16.0);
-                        ui.checkbox(
-                            &mut self.limit_videos,
-                            RichText::new("limit count to").color(theme::TEXT_WEAK),
-                        );
-                        ui.add_enabled(
-                            self.limit_videos,
-                            egui::TextEdit::singleline(&mut self.max_videos)
-                                .desired_width(42.0)
-                                .font(egui::TextStyle::Monospace),
-                        );
-                        ui.label(RichText::new("ffmpeg").color(theme::CYAN_DIM));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.ffmpeg)
-                                .hint_text("auto-detect")
-                                .desired_width(240.0)
-                                .font(egui::TextStyle::Monospace),
-                        );
-                    });
-                }
-                ui.checkbox(
-                    &mut self.ignore_robots,
-                    RichText::new("ignore robots.txt (only for content you have legitimate access to)")
-                        .color(theme::TEXT),
-                );
-
-                ui.collapsing(
-                    RichText::new("ADVANCED").color(theme::VIOLET),
-                    |ui| {
-                        Grid::new("adv").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                            ui.label(RichText::new("max page depth").color(theme::CYAN_DIM));
-                            ui.add(egui::DragValue::new(&mut self.max_depth).clamp_range(1..=30));
-                            ui.end_row();
-                            ui.label(RichText::new("max pages").color(theme::CYAN_DIM));
-                            ui.add(egui::DragValue::new(&mut self.max_pages).clamp_range(1..=100000));
-                            ui.end_row();
-                            ui.label(RichText::new("parallel requests").color(theme::CYAN_DIM));
-                            ui.add(egui::DragValue::new(&mut self.concurrency).clamp_range(1..=16));
-                            ui.end_row();
-                            ui.label(RichText::new("delay per request (ms)").color(theme::CYAN_DIM));
-                            ui.add(egui::DragValue::new(&mut self.delay).clamp_range(0..=10000));
-                            ui.end_row();
-                            ui.label(RichText::new("extra headers").color(theme::CYAN_DIM));
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.headers)
-                                    .hint_text("Name: value (comma separated)")
-                                    .desired_width(320.0)
-                                    .font(egui::TextStyle::Monospace),
-                            );
-                            ui.end_row();
-                            ui.label(RichText::new("include hosts").color(theme::CYAN_DIM));
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.include_hosts)
-                                    .hint_text("cdn.example.com, img.example.com")
-                                    .desired_width(320.0)
-                                    .font(egui::TextStyle::Monospace),
-                            );
-                            ui.end_row();
-                            ui.label(RichText::new("include paths").color(theme::CYAN_DIM));
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.include_paths)
-                                    .hint_text("substring filters, comma separated")
-                                    .desired_width(320.0)
-                                    .font(egui::TextStyle::Monospace),
-                            );
-                            ui.end_row();
-                            ui.label(RichText::new("exclude paths").color(theme::CYAN_DIM));
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.exclude_paths)
-                                    .hint_text("substring filters, comma separated")
-                                    .desired_width(320.0)
-                                    .font(egui::TextStyle::Monospace),
-                            );
-                            ui.end_row();
-                        });
-                    },
-                );
-
-                ui.add_space(4.0);
-
-                // ---- action row ----
-                ui.horizontal(|ui| {
-                    if theme::neon_button(ui, "INITIATE", theme::CYAN, !self.running).clicked() {
-                        self.start();
-                    }
-                    if theme::neon_button(ui, "ABORT", theme::MAGENTA, self.running).clicked() {
-                        self.stop.store(true, Ordering::Relaxed);
-                        self.push_log("CANCELLED - stop requested...".into());
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let mb = self.bytes as f64 / 1024.0 / 1024.0;
-                        ui.label(
-                            RichText::new(format!("PAGES {:04}  ASSETS {:04}  {mb:7.1} MB", self.pages, self.assets))
-                                .color(theme::CYAN)
-                                .text_style(egui::TextStyle::Monospace),
-                        );
-                    });
-                });
-
-                if self.running {
-                    theme::neon_progress(ui, theme::CYAN);
-                    ui.label(
-                        RichText::new(format!(">> {} ...", self.phase))
-                            .color(theme::CYAN)
-                            .text_style(egui::TextStyle::Monospace),
-                    );
+                let tab = self.tab;
+                match tab {
+                    Tab::Mirror => self.mirror_view(ui),
+                    Tab::Download => self.download_view(ui),
+                    Tab::Help => self.help_view(ui),
                 }
 
-                if let Some(err) = &self.error {
-                    ui.label(RichText::new(format!("! {err}")).color(theme::RED));
-                }
-                if let Some(s) = &self.summary {
-                    ui.collapsing(RichText::new("RUN REPORT").color(theme::LIME), |ui| {
-                        ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
-                            for l in s.lines() {
-                                ui.monospace(RichText::new(l).color(theme::log_color(l)));
-                            }
-                        });
-                    });
-                }
+                if tab != Tab::Help {
+                    ui.add_space(4.0);
+                    self.shared_log(ui);
 
-                ui.add_space(4.0);
-
-                // ---- log ----
-                ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
-                    if self.log.is_empty() {
-                        ui.label(
-                            RichText::new(">> standby - paste an entry URL and press INITIATE")
-                                .color(theme::TEXT_WEAK),
+                    // slow scanline sweep while any operation is active
+                    if self.busy() {
+                        let rect = ui.max_rect();
+                        let t = ((ui.input(|i| i.time) % 7.0) / 7.0) as f32;
+                        let y = rect.top() + t * rect.height();
+                        ui.painter().line_segment(
+                            [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
+                            egui::Stroke::new(1.5, Color32::from_rgba_unmultiplied(0, 229, 255, 26)),
                         );
                     }
-                    for line in &self.log {
-                        ui.monospace(RichText::new(line).color(theme::log_color(line)));
-                    }
-                });
-
-                // slow scanline sweep while a run is active
-                if self.running {
-                    let rect = ui.max_rect();
-                    let t = ((ui.input(|i| i.time) % 7.0) / 7.0) as f32;
-                    let y = rect.top() + t * rect.height();
-                    ui.painter().line_segment(
-                        [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
-                        egui::Stroke::new(1.5, Color32::from_rgba_unmultiplied(0, 229, 255, 26)),
-                    );
                 }
             });
+    }
+}
+
+// ---------------------------------------------------------------- mirror tab
+
+impl App {
+    fn mirror_view(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.add_sized(
+                [92.0, 18.0],
+                egui::Label::new(RichText::new("TARGET URL").color(theme::CYAN_DIM)),
+            );
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut self.url)
+                    .hint_text("https://example.com/api/vault/enter?t=...")
+                    .desired_width(ui.available_width() - 8.0)
+                    .font(egui::TextStyle::Monospace),
+            );
+            if !self.busy() && resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                self.start();
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.add_sized(
+                [92.0, 18.0],
+                egui::Label::new(RichText::new("OUTPUT DIR").color(theme::CYAN_DIM)),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.output)
+                    .hint_text("default: ./offline-<host>")
+                    .desired_width(ui.available_width() - 110.0)
+                    .font(egui::TextStyle::Monospace),
+            );
+            if ui.add_enabled(!self.busy(), egui::Button::new("Browse...")).clicked() {
+                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                    self.output = dir.to_string_lossy().to_string();
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.add_sized(
+                [92.0, 18.0],
+                egui::Label::new(RichText::new("COOKIES").color(theme::CYAN_DIM)),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.cookie)
+                    .hint_text("name=value; ...  or use LOGIN+CAPTURE")
+                    .desired_width(ui.available_width() - 170.0)
+                    .font(egui::TextStyle::Monospace),
+            );
+            if theme::neon_button(ui, "LOGIN+CAPTURE", theme::VIOLET, !self.busy()).clicked() {
+                self.start_capture();
+            }
+        });
+        if self.capturing {
+            ui.label(
+                RichText::new(
+                    ">> log in inside the opened browser window, then press DONE to capture the cookies",
+                )
+                .color(theme::VIOLET)
+                .text_style(egui::TextStyle::Monospace),
+            );
+        }
+
+        ui.add_space(2.0);
+        ui.checkbox(
+            &mut self.with_videos,
+            RichText::new("grab Vimeo/YouTube embeds as local MP4s").color(theme::TEXT),
+        );
+        if self.with_videos {
+            ui.horizontal(|ui| {
+                ui.add_space(16.0);
+                ui.checkbox(
+                    &mut self.limit_videos,
+                    RichText::new("limit count to").color(theme::TEXT_WEAK),
+                );
+                ui.add_enabled(
+                    self.limit_videos,
+                    egui::TextEdit::singleline(&mut self.max_videos)
+                        .desired_width(42.0)
+                        .font(egui::TextStyle::Monospace),
+                );
+                ui.label(RichText::new("ffmpeg").color(theme::CYAN_DIM));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.ffmpeg)
+                        .hint_text("auto-detect")
+                        .desired_width(240.0)
+                        .font(egui::TextStyle::Monospace),
+                );
+            });
+        }
+        ui.checkbox(
+            &mut self.ignore_robots,
+            RichText::new("ignore robots.txt (only for content you have legitimate access to)")
+                .color(theme::TEXT),
+        );
+
+        ui.collapsing(
+            RichText::new("ADVANCED").color(theme::VIOLET),
+            |ui| {
+                Grid::new("adv").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                    ui.label(RichText::new("max page depth").color(theme::CYAN_DIM));
+                    ui.add(egui::DragValue::new(&mut self.max_depth).clamp_range(1..=30));
+                    ui.end_row();
+                    ui.label(RichText::new("max pages").color(theme::CYAN_DIM));
+                    ui.add(egui::DragValue::new(&mut self.max_pages).clamp_range(1..=100000));
+                    ui.end_row();
+                    ui.label(RichText::new("parallel requests").color(theme::CYAN_DIM));
+                    ui.add(egui::DragValue::new(&mut self.concurrency).clamp_range(1..=16));
+                    ui.end_row();
+                    ui.label(RichText::new("delay per request (ms)").color(theme::CYAN_DIM));
+                    ui.add(egui::DragValue::new(&mut self.delay).clamp_range(0..=10000));
+                    ui.end_row();
+                    ui.label(RichText::new("extra headers").color(theme::CYAN_DIM));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.headers)
+                            .hint_text("Name: value (comma separated)")
+                            .desired_width(320.0)
+                            .font(egui::TextStyle::Monospace),
+                    );
+                    ui.end_row();
+                    ui.label(RichText::new("include hosts").color(theme::CYAN_DIM));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.include_hosts)
+                            .hint_text("cdn.example.com, img.example.com")
+                            .desired_width(320.0)
+                            .font(egui::TextStyle::Monospace),
+                    );
+                    ui.end_row();
+                    ui.label(RichText::new("include paths").color(theme::CYAN_DIM));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.include_paths)
+                            .hint_text("substring filters, comma separated")
+                            .desired_width(320.0)
+                            .font(egui::TextStyle::Monospace),
+                    );
+                    ui.end_row();
+                    ui.label(RichText::new("exclude paths").color(theme::CYAN_DIM));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.exclude_paths)
+                            .hint_text("substring filters, comma separated")
+                            .desired_width(320.0)
+                            .font(egui::TextStyle::Monospace),
+                    );
+                    ui.end_row();
+                });
+            },
+        );
+
+        ui.add_space(4.0);
+
+        // ---- action row ----
+        ui.horizontal(|ui| {
+            if theme::neon_button(ui, "INITIATE", theme::CYAN, !self.busy()).clicked() {
+                self.start();
+            }
+            if theme::neon_button(ui, "ABORT", theme::MAGENTA, self.running).clicked() {
+                self.stop.store(true, Ordering::Relaxed);
+                self.push_log("CANCELLED - stop requested...".into());
+            }
+            if self.capturing {
+                if theme::neon_button(ui, "DONE", theme::LIME, true).clicked() {
+                    self.capture_stop.store(true, Ordering::Relaxed);
+                    self.push_log("DONE pressed - capturing cookies...".into());
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let mb = self.bytes as f64 / 1024.0 / 1024.0;
+                ui.label(
+                    RichText::new(format!(
+                        "PAGES {:04}  ASSETS {:04}  {mb:7.1} MB",
+                        self.pages, self.assets
+                    ))
+                    .color(theme::CYAN)
+                    .text_style(egui::TextStyle::Monospace),
+                );
+            });
+        });
+
+        if self.running {
+            theme::neon_progress(ui, theme::CYAN, None);
+            ui.label(
+                RichText::new(format!(">> {} ...", self.phase))
+                    .color(theme::CYAN)
+                    .text_style(egui::TextStyle::Monospace),
+            );
+        }
+
+        if let Some(err) = &self.error {
+            ui.label(RichText::new(format!("! {err}")).color(theme::RED));
+        }
+        if let Some(s) = &self.summary {
+            ui.collapsing(RichText::new("RUN REPORT").color(theme::LIME), |ui| {
+                ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+                    for l in s.lines() {
+                        ui.monospace(RichText::new(l).color(theme::log_color(l)));
+                    }
+                });
+            });
+        }
+    }
+}
+
+// ---------------------------------------------------------------- download tab
+
+impl App {
+    fn download_view(&mut self, ui: &mut egui::Ui) {
+        let (ytdlp_ok, ffmpeg_ok) = self.detection.unwrap_or((false, false));
+
+        ui.horizontal(|ui| {
+            ui.add_sized(
+                [92.0, 18.0],
+                egui::Label::new(RichText::new("VIDEO URL").color(theme::CYAN_DIM)),
+            );
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut self.dl_url)
+                    .hint_text("https://www.youtube.com/watch?v=...  Vimeo, TikTok, X, ...")
+                    .desired_width(ui.available_width() - 8.0)
+                    .font(egui::TextStyle::Monospace),
+            );
+            if !self.busy() && resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                self.start_download();
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.add_sized(
+                [92.0, 18.0],
+                egui::Label::new(RichText::new("SAVE TO").color(theme::CYAN_DIM)),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.dl_dir)
+                    .hint_text("default: .\\downloads")
+                    .desired_width(ui.available_width() - 110.0)
+                    .font(egui::TextStyle::Monospace),
+            );
+            if ui.add_enabled(!self.dl_running, egui::Button::new("Browse...")).clicked() {
+                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                    self.dl_dir = dir.to_string_lossy().to_string();
+                }
+            }
+        });
+
+        ui.horizontal(|ui| {
+            ui.add_sized(
+                [92.0, 18.0],
+                egui::Label::new(RichText::new("QUALITY").color(theme::CYAN_DIM)),
+            );
+            ui.radio_value(
+                &mut self.dl_quality,
+                1,
+                RichText::new("best 1080p").color(theme::TEXT),
+            );
+            ui.radio_value(
+                &mut self.dl_quality,
+                0,
+                RichText::new("best available").color(theme::TEXT),
+            );
+            ui.radio_value(
+                &mut self.dl_quality,
+                2,
+                RichText::new("MP3 (audio only)").color(theme::TEXT),
+            );
+        });
+
+        ui.horizontal(|ui| {
+            let (c1, c2) = if ytdlp_ok {
+                (theme::LIME, "READY")
+            } else {
+                (theme::RED, "MISSING")
+            };
+            ui.label(
+                RichText::new(format!("yt-dlp [{c2}]"))
+                    .color(c1)
+                    .text_style(egui::TextStyle::Monospace),
+            );
+            let (c3, c4) = if ffmpeg_ok {
+                (theme::LIME, "READY")
+            } else {
+                (theme::RED, "MISSING")
+            };
+            ui.label(
+                RichText::new(format!("ffmpeg [{c4}]"))
+                    .color(c3)
+                    .text_style(egui::TextStyle::Monospace),
+            );
+            ui.label(
+                RichText::new("see HELP for install steps")
+                    .text_style(egui::TextStyle::Small)
+                    .color(theme::TEXT_WEAK),
+            );
+        });
+        if !ffmpeg_ok && self.dl_quality != 2 {
+            ui.label(
+                RichText::new(
+                    "! ffmpeg missing - the best PRE-MERGED quality will be used instead of 1080p",
+                )
+                .color(theme::AMBER)
+                .text_style(egui::TextStyle::Small),
+            );
+        }
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if theme::neon_button(ui, "DOWNLOAD", theme::CYAN, !self.busy() && !self.dl_url.trim().is_empty())
+                .clicked()
+            {
+                self.start_download();
+            }
+            if theme::neon_button(ui, "CANCEL", theme::MAGENTA, self.dl_running).clicked() {
+                self.dl_stop.store(true, Ordering::Relaxed);
+                self.push_log("CANCELLED - download stop requested...".into());
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let status = if self.dl_running {
+                    format!(
+                        "downloading {}",
+                        self.dl_percent.map_or(String::new(), |p| format!("{p:5.1}%"))
+                    )
+                } else {
+                    String::new()
+                };
+                ui.label(
+                    RichText::new(status)
+                        .color(theme::CYAN)
+                        .text_style(egui::TextStyle::Monospace),
+                );
+            });
+        });
+
+        if self.dl_running {
+            theme::neon_progress(ui, theme::CYAN, self.dl_percent);
+        }
+
+        if let Some(r) = &self.dl_result {
+            let is_err = r.starts_with("FAILED:");
+            ui.label(
+                RichText::new(if is_err { r.clone() } else { format!("saved to: {r}") })
+                    .color(if is_err { theme::RED } else { theme::LIME })
+                    .text_style(egui::TextStyle::Monospace),
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------- help tab
+
+const PLATFORMS: &[&str] = &[
+    "YouTube",
+    "YouTube Music",
+    "Vimeo",
+    "Twitter / X",
+    "Instagram",
+    "Facebook",
+    "TikTok",
+    "Twitch",
+    "Dailymotion",
+    "Reddit",
+    "SoundCloud",
+    "Bilibili",
+    "Rumble",
+    "VK",
+    "Odnoklassniki",
+    "Pinterest",
+    "Steam",
+    "Tumblr",
+    "Arte",
+    "Internet Archive",
+    "Bandcamp",
+    "Naver TV",
+];
+
+impl App {
+    fn help_view(&self, ui: &mut egui::Ui) {
+        let (ytdlp_ok, ffmpeg_ok) = self.detection.unwrap_or((false, false));
+
+        ScrollArea::vertical().show(ui, |ui| {
+            ui.label(RichText::new("SYSTEM STATUS").color(theme::CYAN));
+            Grid::new("status").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+                ui.label(RichText::new("yt-dlp (the download engine)").color(theme::TEXT));
+                let (c, t) = if ytdlp_ok {
+                    (theme::LIME, "READY")
+                } else {
+                    (theme::RED, "MISSING - install with: pip install yt-dlp")
+                };
+                ui.label(RichText::new(t).color(c).text_style(egui::TextStyle::Monospace));
+                ui.end_row();
+                ui.label(RichText::new("ffmpeg (merges video + audio)").color(theme::TEXT));
+                let (c, t) = if ffmpeg_ok {
+                    (theme::LIME, "READY")
+                } else {
+                    (
+                        theme::RED,
+                        "MISSING - install with: winget install Gyan.FFmpeg",
+                    )
+                };
+                ui.label(RichText::new(t).color(c).text_style(egui::TextStyle::Monospace));
+                ui.end_row();
+            });
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.label(RichText::new("SUPPORTED PLATFORMS (DOWNLOAD tab)").color(theme::CYAN));
+            ui.label(
+                RichText::new(
+                    "YouTube, YouTube Music, Vimeo, Twitter / X, Instagram, Facebook, TikTok, \
+                     Twitch, Dailymotion, Reddit, SoundCloud, Bilibili, Rumble, VK, \
+                     Odnoklassniki, Pinterest, Steam, Tumblr, Arte, Internet Archive, \
+                     Bandcamp, Naver TV - and 1000+ more.",
+                )
+                .color(theme::TEXT),
+            );
+            ui.label(
+                RichText::new("full supported-sites list: https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md")
+                    .color(theme::CYAN_DIM)
+                    .text_style(egui::TextStyle::Monospace),
+            );
+            ui.label(
+                RichText::new(
+                    "DRM-protected streams (Netflix, Disney+, most paid streaming) can NOT be downloaded.",
+                )
+                .color(theme::AMBER)
+                .text_style(egui::TextStyle::Small),
+            );
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.label(RichText::new("HOW TO: DOWNLOAD A VIDEO").color(theme::CYAN));
+            for step in [
+                "1. DOWNLOAD tab - paste any supported link",
+                "2. pick a quality (1080p / best / MP3 audio) and a folder",
+                "3. press DOWNLOAD - progress and the saved file appear below",
+            ] {
+                ui.label(
+                    RichText::new(step)
+                        .color(theme::TEXT)
+                        .text_style(egui::TextStyle::Monospace),
+                );
+            }
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.label(RichText::new("HOW TO: MIRROR A MEMBER SITE").color(theme::CYAN));
+            for step in [
+                "1. MIRROR tab - paste the entry or token link exactly as you got it",
+                "2. optional: LOGIN+CAPTURE opens an isolated browser - log in, press DONE",
+                "3. INITIATE mirrors every page, image, PDF and (optionally) embedded video",
+                "4. open the output folder's index.html - everything works offline",
+            ] {
+                ui.label(
+                    RichText::new(step)
+                        .color(theme::TEXT)
+                        .text_style(egui::TextStyle::Monospace),
+                );
+            }
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.label(RichText::new("NOTES").color(theme::CYAN));
+            for note in [
+                "- only same-host pages are followed (use include hosts for CDNs)",
+                "- off-site links stay clickable but need internet",
+                "- robots.txt is respected unless you tick ignore",
+                "- mirror only content you have legitimate access to; personal use",
+            ] {
+                ui.label(
+                    RichText::new(note)
+                        .color(theme::TEXT_WEAK)
+                        .text_style(egui::TextStyle::Monospace),
+                );
+            }
+        });
+    }
+}
+
+// ---------------------------------------------------------------- shared log
+
+impl App {
+    fn shared_log(&mut self, ui: &mut egui::Ui) {
+        ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
+            if self.log.is_empty() {
+                let hint = match self.tab {
+                    Tab::Mirror => ">> standby - paste an entry URL and press INITIATE",
+                    Tab::Download => ">> standby - paste a video link and press DOWNLOAD",
+                    Tab::Help => "",
+                };
+                if !hint.is_empty() {
+                    ui.label(RichText::new(hint).color(theme::TEXT_WEAK));
+                }
+            }
+            for line in &self.log {
+                ui.monospace(RichText::new(line).color(theme::log_color(line)));
+            }
+        });
     }
 }
 
@@ -455,7 +1001,7 @@ fn paint_banner(ui: &mut egui::Ui) {
                     .color(theme::CYAN),
             );
             ui.label(
-                RichText::new("web mirroring unit :: token & cookie authorized")
+                RichText::new("mirror any site :: capture logins :: download videos")
                     .text_style(egui::TextStyle::Small)
                     .color(theme::TEXT_WEAK),
             );

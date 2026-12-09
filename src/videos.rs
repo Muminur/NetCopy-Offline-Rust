@@ -1,6 +1,8 @@
-use anyhow::Result;
+use anyhow::{bail, Result};
 use regex::Regex;
-use std::path::PathBuf;
+use std::io::BufRead;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::crawler::{Event, State};
 use crate::mapper;
@@ -77,19 +79,20 @@ pub fn scan(st: &State) -> (Vec<Embed>, Vec<Occurrence>) {
     (embeds, occurrences)
 }
 
-async fn find_ytdlp() -> Option<Vec<String>> {
+/// Locate yt-dlp (standalone exe, or via python -m). Sync: cheap process probe.
+pub fn find_ytdlp_sync() -> Option<Vec<String>> {
     let candidates: Vec<Vec<&str>> = vec![
         vec!["yt-dlp"],
         vec!["python", "-m", "yt_dlp"],
         vec!["py", "-m", "yt_dlp"],
     ];
     for cand in candidates {
-        let mut cmd = tokio::process::Command::new(cand[0]);
+        let mut cmd = std::process::Command::new(cand[0]);
         cmd.args(&cand[1..]);
         cmd.arg("--version");
         cmd.stdout(std::process::Stdio::null());
         cmd.stderr(std::process::Stdio::null());
-        if let Ok(status) = cmd.status().await {
+        if let Ok(status) = cmd.status() {
             if status.success() {
                 return Some(cand.iter().map(|s| s.to_string()).collect());
             }
@@ -100,12 +103,8 @@ async fn find_ytdlp() -> Option<Vec<String>> {
 
 /// yt-dlp needs ffmpeg to merge best-video + best-audio. Probe PATH; when
 /// absent, the caller is warned and downloads may come out un-merged.
-async fn find_ffmpeg() -> Option<String> {
-    if let Ok(out) = tokio::process::Command::new("where")
-        .arg("ffmpeg")
-        .output()
-        .await
-    {
+pub fn find_ffmpeg_sync() -> Option<String> {
+    if let Ok(out) = std::process::Command::new("where").arg("ffmpeg").output() {
         if out.status.success() {
             let s = String::from_utf8_lossy(&out.stdout);
             if let Some(first) = s.lines().next() {
@@ -115,11 +114,23 @@ async fn find_ffmpeg() -> Option<String> {
             }
         }
     }
-    let mut cmd = tokio::process::Command::new("ffmpeg");
+    // common install shims that may not be on this process's PATH
+    let lad = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    let probes = [
+        PathBuf::from(&lad).join(r"Microsoft\WinGet\Links\ffmpeg.exe"),
+        PathBuf::from(r"C:\ffmpeg\bin\ffmpeg.exe"),
+        PathBuf::from(r"C:\Program Files\ffmpeg\bin\ffmpeg.exe"),
+    ];
+    for p in probes {
+        if p.exists() {
+            return Some(p.to_string_lossy().to_string());
+        }
+    }
+    let mut cmd = std::process::Command::new("ffmpeg");
     cmd.arg("-version");
     cmd.stdout(std::process::Stdio::null());
     cmd.stderr(std::process::Stdio::null());
-    if let Ok(status) = cmd.status().await {
+    if let Ok(status) = cmd.status() {
         if status.success() {
             return Some("ffmpeg".to_string());
         }
@@ -172,7 +183,7 @@ pub async fn process(
     }
     emit(format!("found {} video embed(s)", embeds.len()));
 
-    let Some(prog) = find_ytdlp().await else {
+    let Some(prog) = find_ytdlp_sync() else {
         let mut warnings = vec![];
         for e in &embeds {
             warnings.push(format!("embed left as-is (yt-dlp not found): {} {}", e.provider, e.id));
@@ -186,7 +197,7 @@ pub async fn process(
 
     let ffmpeg = match ffmpeg_arg {
         Some(f) => Some(f),
-        None => find_ffmpeg().await,
+        None => find_ffmpeg_sync(),
     };
     if ffmpeg.is_none() {
         let w = "ffmpeg not found - pass --ffmpeg <path> so videos merge with audio".to_string();
@@ -281,4 +292,183 @@ pub async fn process(
         }
     }
     Ok(warnings)
+}
+
+/// Dedicated downloader for a single video URL (YouTube, Vimeo, or any other
+/// yt-dlp-supported site). Streams progress lines to `report`, honours `stop`,
+/// and returns the path of the finished file.
+pub fn download_direct(
+    url: &str,
+    out_dir: &Path,
+    max_height: Option<u32>,
+    audio_only: bool,
+    ffmpeg_arg: Option<String>,
+    report: &Option<std::sync::mpsc::Sender<Event>>,
+    quiet: bool,
+    stop: &AtomicBool,
+) -> Result<PathBuf> {
+    let emit = |line: String| {
+        if !quiet {
+            println!("{line}");
+        }
+        if let Some(tx) = report {
+            let _ = tx.send(Event::Line(line));
+        }
+    };
+
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        bail!("the link must start with http:// or https://");
+    }
+
+    let Some(prog) = find_ytdlp_sync() else {
+        bail!("yt-dlp is not installed - run: pip install yt-dlp");
+    };
+
+    let ffmpeg = match ffmpeg_arg {
+        Some(f) => Some(f),
+        None => find_ffmpeg_sync(),
+    };
+    if audio_only && ffmpeg.is_none() {
+        bail!("MP3 extraction needs ffmpeg - install it first (see HELP tab)");
+    }
+    if ffmpeg.is_none() {
+        emit(
+            "WARNING: ffmpeg not found - using the best pre-merged quality instead of 1080p".into(),
+        );
+    }
+
+    std::fs::create_dir_all(out_dir)?;
+
+    let fmt = match (audio_only, max_height, ffmpeg.as_ref()) {
+        (true, _, _) => "bestaudio/best".to_string(),
+        (false, Some(h), Some(_)) => format!("bv*[height<={h}]+ba/b[height<={h}]"),
+        // without ffmpeg only pre-merged single-file formats are usable
+        (false, Some(h), None) => format!("b[height<={h}]/b"),
+        (false, None, Some(_)) => "bv*+ba/b".to_string(),
+        (false, None, None) => "b/bv*+ba/b".to_string(),
+    };
+
+    let mut cmd = std::process::Command::new(&prog[0]);
+    cmd.args(&prog[1..]);
+    cmd.args([
+        "--newline",
+        "--no-mtime",
+        "--retries",
+        "5",
+        "-f",
+        &fmt,
+        "-o",
+    ]);
+    cmd.arg(out_dir.join("%(title).100B.%(ext)s"));
+    if audio_only {
+        cmd.args(["-x", "--audio-format", "mp3", "--audio-quality", "0"]);
+    }
+    if let Some(ff) = &ffmpeg {
+        cmd.args(["--ffmpeg-location", ff]);
+    }
+    cmd.arg(url);
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+
+    emit(format!("downloading: {url}"));
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => bail!("failed to start yt-dlp: {e}"),
+    };
+    let stderr = child.stderr.take().unwrap();
+    let reader = std::io::BufReader::new(stderr);
+    let mut last_error = String::new();
+
+    for line in reader.lines() {
+        if stop.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("cancelled");
+        }
+        let Ok(line) = line else { break };
+        if line.starts_with("ERROR:") {
+            last_error = line.clone();
+        }
+        let interesting = line.starts_with("[download]")
+            || line.starts_with("[Merger]")
+            || line.starts_with("[ExtractAudio]")
+            || line.starts_with("Destination:")
+            || line.starts_with("WARNING")
+            || line.starts_with("ERROR");
+        if interesting {
+            emit(line);
+        }
+    }
+    let status = child.wait()?;
+    if !status.success() {
+        bail!(
+            "{}",
+            if last_error.is_empty() {
+                format!("yt-dlp failed ({status})")
+            } else {
+                last_error
+            }
+        );
+    }
+
+    // newest finished file in the folder
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in std::fs::read_dir(out_dir)?.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            continue;
+        }
+        let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        if name.ends_with(".part") || name.ends_with(".ytdl") || name.ends_with(".tmp") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        let Ok(modified) = meta.modified() else { continue };
+        if best.as_ref().map_or(true, |(t, _)| modified > *t) {
+            best = Some((modified, p));
+        }
+    }
+    match best {
+        Some((_, p)) => {
+            emit(format!("saved: {}", p.display()));
+            Ok(p)
+        }
+        None => bail!(
+            "download finished but no file was found in {}",
+            out_dir.display()
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Real download of a tiny public video; requires network + yt-dlp.
+    /// Set OFFLINE_COPY_FFMPEG to a ffmpeg.exe path for the full merge path.
+    #[test]
+    #[ignore = "run manually: cargo test -- --ignored"]
+    fn direct_download_youtube() {
+        let Ok(ffmpeg) = std::env::var("OFFLINE_COPY_FFMPEG") else {
+            eprintln!("skipping: set OFFLINE_COPY_FFMPEG to a ffmpeg.exe path to run this test");
+            return;
+        };
+        let dir = std::env::temp_dir().join("offline-copy-dl-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let stop = AtomicBool::new(false);
+        let p = download_direct(
+            "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+            &dir,
+            None,
+            false,
+            Some(ffmpeg),
+            &None,
+            true,
+            &stop,
+        )
+        .expect("download failed");
+        assert!(p.exists());
+        assert!(std::fs::metadata(&p).unwrap().len() > 10_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
