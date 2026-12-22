@@ -45,8 +45,8 @@ pub fn report_line(cfg: &Config, line: String) {
 
 /// Everything secret that goes into requests, and which host may see it.
 ///
-/// Cookies and headers given by the user go to the entry host and the
-/// --include-host hosts only. Cookies set by a server go back to that server
+/// Cookies and headers given by the user go to the entry host, its www twin
+/// and the --include-host hosts only. Cookies set by a server go back to that server
 /// (or its Domain) only. Redirects can lead anywhere, so this is checked for
 /// every single request.
 #[derive(Default)]
@@ -275,6 +275,16 @@ pub struct Item {
     pub rec: Option<PageRec>,
     pub bytes_len: u64,
     pub new: Vec<(String, u32, bool)>,
+}
+
+/// "example.com" for "www.example.com" and the other way round. Sites use the
+/// two interchangeably; any other subdomain counts as a different host.
+pub fn www_twin(u: &Url) -> Option<String> {
+    let host = u.domain()?;
+    match host.strip_prefix("www.") {
+        Some(apex) => apex.contains('.').then(|| apex.to_string()),
+        None => host.contains('.').then(|| format!("www.{host}")),
+    }
 }
 
 fn allowed(cfg: &Config, u: &Url) -> bool {

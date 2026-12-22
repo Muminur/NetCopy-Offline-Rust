@@ -140,7 +140,9 @@ pub async fn run(
 
     send(&report, Event::Phase("checking robots.txt"));
     let client = build_client(&params)?;
+    // what may be crawled is also what may see the user's cookies and headers
     let mut allowed_hosts = vec![host.clone()];
+    allowed_hosts.extend(crawler::www_twin(&entry));
     allowed_hosts.extend(params.include_hosts.iter().cloned());
     let cookies = Arc::new(Mutex::new(Cookies::new(
         params.cookie.as_deref().unwrap_or(""),
