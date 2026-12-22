@@ -10,6 +10,10 @@ use crate::pipeline::{self, Params};
 use crate::theme;
 
 const MAX_LOG_LINES: usize = 4000;
+/// Room for "PAGES 0000  ASSETS 0000  00000.0 MB" next to the action buttons.
+const STATS_WIDTH: f32 = 260.0;
+/// Rows ending in a button: tall enough to keep label, field and button centred.
+const BUTTON_ROW_HEIGHT: f32 = 35.0;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
@@ -345,6 +349,12 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.show(ctx);
+    }
+}
+
+impl App {
+    fn show(&mut self, ctx: &egui::Context) {
         // drain progress events (collect first to avoid borrow conflicts)
         let mut events: Vec<Event> = Vec::new();
         if let Some(rx) = &self.rx {
@@ -507,36 +517,43 @@ impl App {
             }
         });
         ui.horizontal(|ui| {
+            ui.set_min_height(BUTTON_ROW_HEIGHT);
             ui.add_sized(
                 [92.0, 18.0],
                 egui::Label::new(RichText::new("OUTPUT DIR").color(theme::CYAN_DIM)),
             );
-            ui.add(
-                egui::TextEdit::singleline(&mut self.output)
-                    .hint_text("default: ./offline-<host>")
-                    .desired_width(ui.available_width() - 110.0)
-                    .font(egui::TextStyle::Monospace),
-            );
-            if ui.add_enabled(!self.busy(), egui::Button::new("Browse...")).clicked() {
-                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                    self.output = dir.to_string_lossy().to_string();
+            // button first, from the right; the field takes whatever is left
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.add_enabled(!self.busy(), egui::Button::new("Browse...")).clicked() {
+                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                        self.output = dir.to_string_lossy().to_string();
+                    }
                 }
-            }
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.output)
+                        .hint_text("default: ./offline-<host>")
+                        .desired_width(ui.available_width() - 8.0)
+                        .font(egui::TextStyle::Monospace),
+                );
+            });
         });
         ui.horizontal(|ui| {
+            ui.set_min_height(BUTTON_ROW_HEIGHT);
             ui.add_sized(
                 [92.0, 18.0],
                 egui::Label::new(RichText::new("COOKIES").color(theme::CYAN_DIM)),
             );
-            ui.add(
-                egui::TextEdit::singleline(&mut self.cookie)
-                    .hint_text("name=value; ...  or use LOGIN+CAPTURE")
-                    .desired_width(ui.available_width() - 170.0)
-                    .font(egui::TextStyle::Monospace),
-            );
-            if theme::neon_button(ui, "LOGIN+CAPTURE", theme::VIOLET, !self.busy()).clicked() {
-                self.start_capture();
-            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if theme::neon_button(ui, "LOGIN+CAPTURE", theme::VIOLET, !self.busy()).clicked() {
+                    self.start_capture();
+                }
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.cookie)
+                        .hint_text("name=value; ...  or use LOGIN+CAPTURE")
+                        .desired_width(ui.available_width() - 8.0)
+                        .font(egui::TextStyle::Monospace),
+                );
+            });
         });
         if self.capturing {
             ui.label(
@@ -570,7 +587,7 @@ impl App {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.ffmpeg)
                         .hint_text("auto-detect")
-                        .desired_width(240.0)
+                        .desired_width((ui.available_width() - 8.0).min(240.0))
                         .font(egui::TextStyle::Monospace),
                 );
             });
@@ -635,6 +652,16 @@ impl App {
 
         ui.add_space(4.0);
 
+        let stats = RichText::new(format!(
+            "PAGES {:04}  ASSETS {:04}  {:7.1} MB",
+            self.pages,
+            self.assets,
+            self.bytes as f64 / 1024.0 / 1024.0
+        ))
+        .color(theme::CYAN)
+        .text_style(egui::TextStyle::Monospace);
+        let mut stats = Some(stats);
+
         // ---- action row ----
         ui.horizontal(|ui| {
             if theme::neon_button(ui, "INITIATE", theme::CYAN, !self.busy()).clicked() {
@@ -650,18 +677,16 @@ impl App {
                     self.push_log("DONE pressed - capturing cookies...".into());
                 }
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let mb = self.bytes as f64 / 1024.0 / 1024.0;
-                ui.label(
-                    RichText::new(format!(
-                        "PAGES {:04}  ASSETS {:04}  {mb:7.1} MB",
-                        self.pages, self.assets
-                    ))
-                    .color(theme::CYAN)
-                    .text_style(egui::TextStyle::Monospace),
-                );
-            });
+            if ui.available_width() >= STATS_WIDTH {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(stats.take().unwrap_or_default());
+                });
+            }
         });
+        // narrow window: the counters get their own line
+        if let Some(stats) = stats {
+            ui.label(stats);
+        }
 
         if self.running {
             theme::neon_progress(ui, theme::CYAN, None);
@@ -709,21 +734,24 @@ impl App {
             }
         });
         ui.horizontal(|ui| {
+            ui.set_min_height(BUTTON_ROW_HEIGHT);
             ui.add_sized(
                 [92.0, 18.0],
                 egui::Label::new(RichText::new("SAVE TO").color(theme::CYAN_DIM)),
             );
-            ui.add(
-                egui::TextEdit::singleline(&mut self.dl_dir)
-                    .hint_text("default: .\\downloads")
-                    .desired_width(ui.available_width() - 110.0)
-                    .font(egui::TextStyle::Monospace),
-            );
-            if ui.add_enabled(!self.dl_running, egui::Button::new("Browse...")).clicked() {
-                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                    self.dl_dir = dir.to_string_lossy().to_string();
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.add_enabled(!self.dl_running, egui::Button::new("Browse...")).clicked() {
+                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                        self.dl_dir = dir.to_string_lossy().to_string();
+                    }
                 }
-            }
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.dl_dir)
+                        .hint_text("default: .\\downloads")
+                        .desired_width(ui.available_width() - 8.0)
+                        .font(egui::TextStyle::Monospace),
+                );
+            });
         });
 
         ui.horizontal(|ui| {
@@ -988,6 +1016,7 @@ pub fn launch() -> Result<(), eframe::Error> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([940.0, 720.0])
+            .with_min_inner_size([640.0, 480.0])
             .with_title("OFFLINE COPY // neon")
             .with_icon(crate::icon::app_icon()),
         ..Default::default()
@@ -996,4 +1025,89 @@ pub fn launch() -> Result<(), eframe::Error> {
         crate::theme::apply(&cc.egui_ctx);
         Box::<App>::default()
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{pos2, vec2, Rect, Shape};
+
+    /// Lay the app out without a window and return every text with its place.
+    fn texts(app: &mut App, size: Vec2) -> Vec<(String, Rect)> {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut out = Vec::new();
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)),
+                ..Default::default()
+            };
+            out = ctx.run(input, |ctx| app.show(ctx)).shapes;
+        }
+        out.into_iter()
+            .filter_map(|c| match c.shape {
+                Shape::Text(t) => {
+                    Some((t.galley.text().to_string(), t.visual_bounding_rect()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[track_caller]
+    fn assert_fits(app: &mut App, size: Vec2, labels: &[&str]) {
+        let texts = texts(app, size);
+        let mut placed: Vec<(&str, Rect)> = Vec::new();
+        for label in labels {
+            let (_, r) = texts
+                .iter()
+                .find(|(t, _)| t.contains(label) && !t.starts_with("name=value"))
+                .unwrap_or_else(|| panic!("{label} not drawn at {size:?}"));
+            // 12 px window margin, and buttons have 18 px padding around the text
+            assert!(
+                r.left() >= 12.0 && r.right() <= size.x - 11.5,
+                "{label} spans {:?} in a {} px wide window",
+                r.x_range(),
+                size.x
+            );
+            for (other, o) in &placed {
+                assert!(!r.intersects(*o), "{label} overlaps {other} at {size:?}");
+            }
+            placed.push((label, *r));
+        }
+    }
+
+    #[track_caller]
+    fn assert_level(app: &mut App, size: Vec2, a: &str, b: &str) {
+        let texts = texts(app, size);
+        let y = |l: &str| texts.iter().find(|(t, _)| t == l).unwrap().1.center().y;
+        assert!((y(a) - y(b)).abs() <= 2.0, "{a} at {}, {b} at {}", y(a), y(b));
+    }
+
+    const SIZES: [Vec2; 3] = [vec2(940.0, 720.0), vec2(1400.0, 900.0), vec2(640.0, 480.0)];
+
+    #[test]
+    fn mirror_tab_fits_the_window() {
+        for size in SIZES {
+            let mut app = App { bytes: 123_456_789, ..App::default() };
+            let labels = ["Browse...", "LOGIN+CAPTURE", "INITIATE", "ABORT", "PAGES 0000"];
+            assert_fits(&mut app, size, &labels);
+            assert_level(&mut app, size, "OUTPUT DIR", "Browse...");
+            assert_level(&mut app, size, "COOKIES", "LOGIN+CAPTURE");
+            app.with_videos = true;
+            assert_fits(&mut app, size, &["limit count to", "auto-detect", "PAGES 0000"]);
+            app.capturing = true;
+            assert_fits(&mut app, size, &["INITIATE", "ABORT", "DONE", "PAGES 0000"]);
+        }
+    }
+
+    #[test]
+    fn download_tab_fits_the_window() {
+        for size in SIZES {
+            let mut app = App { tab: Tab::Download, dl_running: true, ..App::default() };
+            app.dl_percent = Some(100.0);
+            let labels = ["Browse...", "MP3 (audio only)", "see HELP", "CANCEL", "downloading 100"];
+            assert_fits(&mut app, size, &labels);
+        }
+    }
 }
