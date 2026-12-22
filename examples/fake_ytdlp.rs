@@ -59,6 +59,19 @@ fn main() {
             .spawn()
             .unwrap();
         let _ = child.wait();
+    } else if url.contains("audio") {
+        // like yt-dlp: a video of the same name counts as the download, is
+        // converted, and is then deleted as the intermediate file
+        let _ = std::fs::remove_file(dest.with_extension("webm"));
+        let mp3 = dest.with_extension("mp3");
+        std::fs::write(&mp3, "new audio").unwrap();
+        report_path(&mp3);
+    } else if url.contains("playlist") {
+        writeln!(out, "[download] Downloading playlist: Some list").unwrap();
+        if after("--playlist-items", 1).as_deref() != Some("0") {
+            std::fs::write(&dest, "first video of many").unwrap();
+            report_path(&dest);
+        }
     } else if url.contains("fail") {
         std::fs::write(dest.with_extension("f137.mp4"), "leftover").unwrap();
         eprintln!("ERROR: no such video");

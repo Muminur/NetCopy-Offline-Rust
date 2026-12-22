@@ -364,6 +364,7 @@ pub fn download_direct(
     download_with(&prog, url, out_dir, max_height, audio_only, ffmpeg_arg, report, stop)
 }
 
+
 /// `download_direct` with the yt-dlp command given by the caller.
 #[allow(clippy::too_many_arguments)]
 fn download_with(
@@ -415,6 +416,21 @@ fn download_with(
     ));
     let _ = std::fs::remove_file(&path_file);
 
+    // yt-dlp converts and then deletes any same-named file it finds, so MP3s
+    // are made in a folder of their own and moved out when finished
+    let work = if audio_only {
+        let d = out_dir.join(format!(
+            ".offline-copy-mp3-{}-{}",
+            std::process::id(),
+            RUN.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&d)?;
+        Some(WorkDir(d))
+    } else {
+        None
+    };
+    let dest_dir = work.as_ref().map_or(out_dir, |w| &w.0);
+
     let mut cmd = Command::new(&prog[0]);
     cmd.args(&prog[1..]);
     cmd.args([
@@ -427,7 +443,7 @@ fn download_with(
         &fmt,
         "-o",
     ]);
-    cmd.arg(Path::new(&template_path(out_dir)).join("%(title).100B.%(ext)s"));
+    cmd.arg(Path::new(&template_path(dest_dir)).join("%(title).100B.%(ext)s"));
     cmd.args(["--print-to-file", "after_move:filepath"]);
     cmd.arg(template_path(&path_file));
     if audio_only {
@@ -455,12 +471,44 @@ fn download_with(
         }
         bail!("{last_error}");
     }
-    if let Some(p) = reported.filter(|p| p.is_file()) {
-        return Ok(p);
+    let file = match reported.filter(|p| p.is_file()) {
+        Some(p) => p,
+        None => newest_file(dest_dir)?,
+    };
+    if work.is_none() {
+        return Ok(file);
     }
-    // no path reported: newest finished file in the folder
+    let target = free_name(out_dir, &file);
+    std::fs::rename(&file, &target)?;
+    Ok(target)
+}
+
+/// Removed with everything in it when the download ends, however it ends.
+struct WorkDir(PathBuf);
+
+impl Drop for WorkDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// `file`'s name in `dir`, with " (2)", " (3)"... added if it is taken.
+fn free_name(dir: &Path, file: &Path) -> PathBuf {
+    let part = |p: Option<&std::ffi::OsStr>| p.unwrap_or_default().to_string_lossy().to_string();
+    let (stem, ext) = (part(file.file_stem()), part(file.extension()));
+    let mut target = dir.join(file.file_name().unwrap_or_default());
+    let mut n = 2;
+    while target.exists() {
+        target = dir.join(format!("{stem} ({n}).{ext}"));
+        n += 1;
+    }
+    target
+}
+
+/// Fallback when yt-dlp reports no path.
+fn newest_file(dir: &Path) -> Result<PathBuf> {
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
-    for entry in std::fs::read_dir(out_dir)?.flatten() {
+    for entry in std::fs::read_dir(dir)?.flatten() {
         let p = entry.path();
         if p.is_dir() {
             continue;
@@ -479,7 +527,7 @@ fn download_with(
         Some((_, p)) => Ok(p),
         None => bail!(
             "download finished but no file was found in {}",
-            out_dir.display()
+            dir.display()
         ),
     }
 }
@@ -517,6 +565,10 @@ mod tests {
     /// Start a download on its own thread so a hang fails the test instead of
     /// blocking it.
     fn start(mode: &str, dir: &Path) -> Run {
+        start_as(mode, dir, false)
+    }
+
+    fn start_as(mode: &str, dir: &Path, audio: bool) -> Run {
         let (tx, lines) = mpsc::channel();
         let (rtx, result) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
@@ -527,7 +579,7 @@ mod tests {
                 &url,
                 &dir,
                 None,
-                false,
+                audio,
                 Some("ffmpeg".into()),
                 &Some(tx),
                 &stop2,
@@ -626,6 +678,51 @@ mod tests {
         assert_eq!(finish(&run).unwrap(), dir.join("clip.mp4"));
         let log = log(&run);
         assert!(log.iter().any(|l| l.contains(" --no-playlist ")), "{log:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn mp3_extraction_leaves_existing_files_alone() {
+        let dir = temp_dir("audio");
+        std::fs::write(dir.join("clip.webm"), "my video").unwrap();
+        std::fs::write(dir.join("clip.mp3"), "my old mp3").unwrap();
+        assert_eq!(finish(&start_as("audio", &dir, true)).unwrap(), dir.join("clip (2).mp3"));
+        assert_eq!(finish(&start_as("audio", &dir, true)).unwrap(), dir.join("clip (3).mp3"));
+        // and nothing else is left behind
+        assert_eq!(names(&dir), ["clip (2).mp3", "clip (3).mp3", "clip.mp3", "clip.webm"]);
+        let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap();
+        assert_eq!(read("clip.webm"), "my video");
+        assert_eq!(read("clip.mp3"), "my old mp3");
+        assert_eq!(read("clip (2).mp3"), "new audio");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_or_cancelled_mp3_leaves_nothing_behind() {
+        let dir = temp_dir("audio-fail");
+        assert!(finish(&start_as("fail", &dir, true)).is_err());
+        assert_eq!(names(&dir), Vec::<String>::new());
+
+        let run = start_as("hang", &dir, true);
+        let t = Instant::now();
+        while names(&dir).is_empty() {
+            assert!(t.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        run.stop.store(true, Ordering::Relaxed);
+        assert_eq!(finish(&run).unwrap_err().to_string(), "cancelled");
+        assert_eq!(names(&dir), Vec::<String>::new());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -730,7 +827,9 @@ mod tests {
         std::fs::write(dir.join("newer.txt"), "x").unwrap();
         assert_eq!(get(false).0, video);
         // the path after extraction, not the intermediate audio file
-        assert_eq!(get(true).0.extension().unwrap(), "mp3");
+        let mp3 = get(true).0;
+        assert_eq!(mp3, video.with_extension("mp3"));
+        assert!(video.exists(), "making the MP3 removed the saved video");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
