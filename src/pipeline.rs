@@ -105,7 +105,6 @@ pub fn build_client(params: &Params) -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .user_agent(&params.user_agent)
         .redirect(reqwest::redirect::Policy::none())
-        .default_headers(parse_headers(&params.headers)?)
         .build()?)
 }
 
@@ -141,8 +140,12 @@ pub async fn run(
 
     send(&report, Event::Phase("checking robots.txt"));
     let client = build_client(&params)?;
-    let cookies = Arc::new(Mutex::new(Cookies::parse(
+    let mut allowed_hosts = vec![host.clone()];
+    allowed_hosts.extend(params.include_hosts.iter().cloned());
+    let cookies = Arc::new(Mutex::new(Cookies::new(
         params.cookie.as_deref().unwrap_or(""),
+        parse_headers(&params.headers)?,
+        allowed_hosts.clone(),
     )));
 
     let robots = if params.ignore_robots {
@@ -157,9 +160,6 @@ pub async fn run(
         }
         Some(rb)
     };
-
-    let mut allowed_hosts = vec![host.clone()];
-    allowed_hosts.extend(params.include_hosts.iter().cloned());
 
     let cfg = Arc::new(CrawlConfig {
         out: out.clone(),

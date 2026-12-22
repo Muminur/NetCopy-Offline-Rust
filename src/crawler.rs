@@ -1,6 +1,6 @@
 use anyhow::{bail, Result};
 use regex::Regex;
-use reqwest::header::{HeaderMap, CONTENT_TYPE, LOCATION, SET_COOKIE};
+use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE, COOKIE, LOCATION, SET_COOKIE};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,45 +43,73 @@ pub fn report_line(cfg: &Config, line: String) {
 
 // ---------- cookies ----------
 
+/// Everything secret that goes into requests, and which host may see it.
+///
+/// Cookies and headers given by the user go to the entry host and the
+/// --include-host hosts only. Cookies set by a server go back to that server
+/// (or its Domain) only. Redirects can lead anywhere, so this is checked for
+/// every single request.
 #[derive(Default)]
 pub struct Cookies {
-    map: BTreeMap<String, String>,
+    user: BTreeMap<String, String>,
+    extra: HeaderMap,
+    trusted: Vec<String>,
+    /// (host, also sent to subdomains) -> name -> value
+    jar: BTreeMap<(String, bool), BTreeMap<String, String>>,
 }
 
 impl Cookies {
-    pub fn parse(s: &str) -> Self {
-        let mut c = Self::default();
-        for pair in s.split(';') {
-            if let Some((n, v)) = pair.trim().split_once('=') {
-                c.map.insert(n.trim().to_string(), v.trim().to_string());
+    pub fn new(user: &str, extra: HeaderMap, trusted: Vec<String>) -> Self {
+        let user = user
+            .split(';')
+            .filter_map(|pair| pair.trim().split_once('='))
+            .map(|(n, v)| (n.trim().to_string(), v.trim().to_string()))
+            .collect();
+        Cookies { user, extra, trusted, jar: BTreeMap::new() }
+    }
+
+    /// The headers to send with a request to `url`.
+    pub fn headers_for(&self, url: &Url) -> Result<HeaderMap> {
+        let host = url.host_str().unwrap_or("");
+        let trusted = self.trusted.iter().any(|h| h == host);
+        let mut headers = if trusted { self.extra.clone() } else { HeaderMap::new() };
+        let mut cookies = if trusted { self.user.clone() } else { BTreeMap::new() };
+        for ((domain, subdomains), set) in &self.jar {
+            if host == domain || (*subdomains && is_subdomain(host, domain)) {
+                cookies.extend(set.clone());
             }
         }
-        c
-    }
-    pub fn header(&self) -> Option<String> {
-        if self.map.is_empty() {
-            return None;
+        if !cookies.is_empty() {
+            let line: Vec<String> = cookies.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            headers.insert(COOKIE, HeaderValue::from_str(&line.join("; "))?);
         }
-        Some(
-            self.map
-                .iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect::<Vec<_>>()
-                .join("; "),
-        )
+        Ok(headers)
     }
-    pub fn absorb(&mut self, headers: &HeaderMap) {
+
+    /// Remember the Set-Cookie headers of a response from `url`.
+    pub fn absorb(&mut self, url: &Url, headers: &HeaderMap) {
+        let host = url.host_str().unwrap_or("");
         for sc in headers.get_all(SET_COOKIE) {
-            let s = sc.to_str().unwrap_or("");
-            if let Some(kv) = s.split(';').next() {
-                if let Some((n, v)) = kv.split_once('=') {
-                    self.map.insert(n.trim().to_string(), v.trim().to_string());
-                }
-            }
+            let mut parts = sc.to_str().unwrap_or("").split(';');
+            let Some((n, v)) = parts.next().and_then(|kv| kv.split_once('=')) else { continue };
+            let domain = parts
+                .filter_map(|a| a.split_once('='))
+                .find(|(k, _)| k.trim().eq_ignore_ascii_case("domain"))
+                .map(|(_, d)| d.trim().trim_start_matches('.').to_ascii_lowercase())
+                .filter(|d| !d.is_empty() && d.contains('.') && url.domain().is_some());
+            let scope = match domain {
+                Some(d) if d == host || is_subdomain(host, &d) => (d, true),
+                Some(_) => continue, // a host can't set cookies for someone else
+                None => (host.to_string(), false),
+            };
+            self.jar.entry(scope).or_default().insert(n.trim().to_string(), v.trim().to_string());
         }
     }
 }
 
+fn is_subdomain(host: &str, domain: &str) -> bool {
+    host.strip_suffix(domain).is_some_and(|rest| rest.ends_with('.'))
+}
 // ---------- robots ----------
 
 pub struct Robots {
@@ -165,16 +193,9 @@ pub async fn fetch_once(
     let mut current: Url = url.parse()?;
     let mut hops = vec![current.to_string()];
     loop {
-        let cookie_hdr = { cookies.lock().unwrap().header() };
-        let mut req = client.get(current.clone());
-        if let Some(ch) = cookie_hdr {
-            req = req.header(reqwest::header::COOKIE, ch);
-        }
-        let resp = req.send().await?;
-        {
-            let mut c = cookies.lock().unwrap();
-            c.absorb(resp.headers());
-        }
+        let headers = cookies.lock().unwrap().headers_for(&current)?;
+        let resp = client.get(current.clone()).headers(headers).send().await?;
+        cookies.lock().unwrap().absorb(&current, resp.headers());
         let status = resp.status().as_u16();
         if (300..400).contains(&status) {
             let Some(loc) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok()) else {
@@ -611,6 +632,30 @@ mod tests {
             report,
             stop: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    #[test]
+    fn cookies_follow_the_domain_attribute() {
+        let url = |h: &str| Url::parse(&format!("https://{h}/")).unwrap();
+        let sent = |c: &Cookies, h: &str| {
+            c.headers_for(&url(h)).unwrap().get(COOKIE).map(|v| v.to_str().unwrap().to_string())
+        };
+        let mut c = Cookies::new("u=1", HeaderMap::new(), vec!["app.site.test".into()]);
+        let mut set = HeaderMap::new();
+        for v in ["host=a", "wide=b; Path=/; Domain=.Site.test", "bad=c; Domain=other.test"] {
+            set.append(SET_COOKIE, HeaderValue::from_static(v));
+        }
+        c.absorb(&url("app.site.test"), &set);
+        assert_eq!(sent(&c, "app.site.test").as_deref(), Some("host=a; u=1; wide=b"));
+        assert_eq!(sent(&c, "cdn.site.test").as_deref(), Some("wide=b"));
+        assert_eq!(sent(&c, "evilsite.test"), None);
+        assert_eq!(sent(&c, "other.test"), None);
+
+        // a rotated session replaces the value the user supplied
+        let mut set = HeaderMap::new();
+        set.append(SET_COOKIE, HeaderValue::from_static("u=2"));
+        c.absorb(&url("app.site.test"), &set);
+        assert_eq!(sent(&c, "app.site.test").as_deref(), Some("host=a; u=2; wide=b"));
     }
 
     /// The GUI log is fed by the channel only: every line, once, in order.
