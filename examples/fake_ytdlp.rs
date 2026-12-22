@@ -51,6 +51,9 @@ fn main() {
         std::fs::write(&dest, "video").unwrap();
         report_path(&dest);
     } else if url.contains("hang") {
+        if url.contains("partial") {
+            std::fs::write(dest.with_file_name("clip.mp4.part"), "half a video").unwrap();
+        }
         // the standalone yt-dlp.exe runs its real work in a child process
         let beat = dest.with_file_name("heartbeat.txt");
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())

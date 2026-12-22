@@ -459,6 +459,7 @@ fn download_with(
     cmd.arg(url);
 
     emit(format!("downloading: {url}"));
+    let started = std::time::SystemTime::now();
     let playlist = std::cell::Cell::new(false);
     let outcome = run_ytdlp(&mut cmd, stop, &|line: String| {
         if line.starts_with("[download] Downloading playlist:") {
@@ -472,6 +473,11 @@ fn download_with(
     let _ = std::fs::remove_file(&path_file);
     let (status, last_error) = match outcome {
         Ok(Some(done)) => done,
+        // yt-dlp picks its .part file up again when the download is repeated;
+        // an MP3's goes away with its work folder
+        Ok(None) if work.is_none() && has_partial_since(out_dir, started) => {
+            bail!("cancelled (partial file kept; download again to resume)")
+        }
         Ok(None) => bail!("cancelled"),
         Err(e) => bail!("failed to start yt-dlp: {e}"),
     };
@@ -516,6 +522,16 @@ fn free_name(dir: &Path, file: &Path) -> PathBuf {
         n += 1;
     }
     target
+}
+
+/// Is there a yt-dlp .part file in `dir` that was written to after `since`?
+fn has_partial_since(dir: &Path, since: std::time::SystemTime) -> bool {
+    std::fs::read_dir(dir).into_iter().flatten().flatten().any(|entry| {
+        entry.file_name().to_string_lossy().ends_with(".part")
+            && std::fs::metadata(entry.path())
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t >= since)
+    })
 }
 
 /// Fallback when yt-dlp reports no path.
@@ -665,6 +681,28 @@ mod tests {
     }
 
     #[test]
+    fn cancel_mentions_the_partial_file_only_when_it_left_one() {
+        let dir = temp_dir("cancel-partial");
+        let old = dir.join("other.mp4.part"); // from some earlier download
+        std::fs::write(&old, "x").unwrap();
+        let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(&old).unwrap().set_modified(hour_ago).unwrap();
+
+        for (mode, want) in [
+            ("hang", "cancelled"),
+            ("hang-partial", "cancelled (partial file kept; download again to resume)"),
+        ] {
+            let _ = std::fs::remove_file(dir.join("heartbeat.txt"));
+            let run = start(mode, &dir);
+            wait_for(&dir.join("heartbeat.txt"));
+            run.stop.store(true, Ordering::Relaxed);
+            assert_eq!(finish(&run).unwrap_err().to_string(), want);
+        }
+        assert!(dir.join("clip.mp4.part").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn failed_exit_reports_the_error_line() {
         let dir = temp_dir("fail");
         let e = finish(&start("fail", &dir)).unwrap_err();
@@ -726,7 +764,7 @@ mod tests {
         assert!(finish(&start_as("fail", &dir, true)).is_err());
         assert_eq!(names(&dir), Vec::<String>::new());
 
-        let run = start_as("hang", &dir, true);
+        let run = start_as("hang-partial", &dir, true);
         let t = Instant::now();
         while names(&dir).is_empty() {
             assert!(t.elapsed() < Duration::from_secs(20));
