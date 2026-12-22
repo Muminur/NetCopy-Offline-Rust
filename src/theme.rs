@@ -77,36 +77,36 @@ pub fn apply(ctx: &egui::Context) {
     let rounding = egui::Rounding::same(3.0);
     v.widgets.noninteractive.bg_fill = PANEL;
     v.widgets.noninteractive.weak_bg_fill = PANEL;
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, PANEL_BORDER);
-    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, PANEL_BORDER);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT);
     v.widgets.noninteractive.rounding = rounding;
 
     v.widgets.inactive.bg_fill = Color32::from_rgb(11, 16, 31);
     v.widgets.inactive.weak_bg_fill = Color32::from_rgb(11, 16, 31);
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(38, 54, 92));
-    v.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(38, 54, 92));
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT);
     v.widgets.inactive.rounding = rounding;
 
     v.widgets.hovered.bg_fill = Color32::from_rgb(13, 24, 46);
     v.widgets.hovered.weak_bg_fill = Color32::from_rgb(13, 24, 46);
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0, CYAN_DIM);
-    v.widgets.hovered.fg_stroke = Stroke::new(1.0, CYAN);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, CYAN_DIM);
+    v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, CYAN);
     v.widgets.hovered.rounding = rounding;
 
     v.widgets.active.bg_fill = Color32::from_rgb(0, 62, 72);
     v.widgets.active.weak_bg_fill = Color32::from_rgb(0, 62, 72);
-    v.widgets.active.bg_stroke = Stroke::new(1.2, CYAN);
-    v.widgets.active.fg_stroke = Stroke::new(1.0, CYAN);
+    v.widgets.active.bg_stroke = Stroke::new(1.2_f32, CYAN);
+    v.widgets.active.fg_stroke = Stroke::new(1.0_f32, CYAN);
     v.widgets.active.rounding = rounding;
 
     v.widgets.open.bg_fill = PANEL;
     v.widgets.open.weak_bg_fill = PANEL;
-    v.widgets.open.bg_stroke = Stroke::new(1.0, CYAN_DIM);
-    v.widgets.open.fg_stroke = Stroke::new(1.0, CYAN);
+    v.widgets.open.bg_stroke = Stroke::new(1.0_f32, CYAN_DIM);
+    v.widgets.open.fg_stroke = Stroke::new(1.0_f32, CYAN);
     v.widgets.open.rounding = rounding;
 
     v.selection.bg_fill = Color32::from_rgba_unmultiplied(0, 229, 255, 45);
-    v.selection.stroke = Stroke::new(1.0, CYAN);
+    v.selection.stroke = Stroke::new(1.0_f32, CYAN);
 
     style.spacing.item_spacing = Vec2::new(8.0, 7.0);
     style.spacing.button_padding = Vec2::new(14.0, 8.0);
@@ -124,9 +124,9 @@ pub fn neon_rect(p: &egui::Painter, rect: Rect, color: Color32, rounding: f32) {
     for (expand, alpha) in passes {
         let r = rect.expand(expand);
         let stroke = if expand <= 0.0 {
-            Stroke::new(1.4, color)
+            Stroke::new(1.4_f32, color)
         } else {
-            Stroke::new(1.0, color.gamma_multiply(alpha as f32 / 255.0))
+            Stroke::new(1.0_f32, color.gamma_multiply(alpha as f32 / 255.0))
         };
         p.rect_stroke(r, rounding, stroke);
     }
@@ -157,7 +157,7 @@ pub fn paint_backdrop(ui: &Ui) {
     while x < rect.right() {
         p.line_segment(
             [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
-            Stroke::new(1.0, grid),
+            Stroke::new(1.0_f32, grid),
         );
         x += step;
     }
@@ -165,32 +165,10 @@ pub fn paint_backdrop(ui: &Ui) {
     while y < rect.bottom() {
         p.line_segment(
             [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
-            Stroke::new(1.0, grid),
+            Stroke::new(1.0_f32, grid),
         );
         y += step;
     }
-}
-
-/// Framed section panel with a neon edge.
-pub fn neon_panel<F: FnOnce(&mut Ui)>(ui: &mut Ui, accent: Color32, add: F) {
-    let (rect, resp) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), 0.0),
-        Sense::hover(),
-    );
-    let _ = resp;
-    let _ = rect;
-    // egui has no measure-first API; simplest robust approach:
-    egui::Frame::none()
-        .fill(Color32::from_rgba_unmultiplied(10, 15, 30, 160))
-        .stroke(Stroke::new(1.0, PANEL_BORDER))
-        .rounding(4.0)
-        .inner_margin(10.0)
-        .show(ui, |ui| {
-            let p = ui.painter();
-            let r = ui.max_rect();
-            neon_rect(p, r, accent, 4.0);
-            add(ui);
-        });
 }
 
 /// Custom neon button (Orbitron text). Returns the click response.
@@ -251,7 +229,7 @@ pub fn neon_tab(ui: &mut Ui, label: &str, active: bool) -> egui::Response {
         p.rect_filled(rect, 3.0, Color32::from_rgba_unmultiplied(0, 229, 255, 10));
         neon_rect(p, rect, CYAN_DIM, 3.0);
     } else {
-        p.rect_stroke(rect, 3.0, Stroke::new(1.0, PANEL_BORDER));
+        p.rect_stroke(rect, 3.0, Stroke::new(1.0_f32, PANEL_BORDER));
     }
     p.galley(rect.center() - galley.size() * 0.5, galley, text_color);
     resp

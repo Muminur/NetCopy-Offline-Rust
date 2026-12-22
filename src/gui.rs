@@ -36,7 +36,6 @@ pub struct App {
     limit_videos: bool,
     max_videos: String,
     ffmpeg: String,
-    show_advanced: bool,
 
     // downloader form
     dl_url: String,
@@ -89,7 +88,6 @@ impl Default for App {
             limit_videos: false,
             max_videos: String::new(),
             ffmpeg: String::new(),
-            show_advanced: false,
 
             dl_url: String::new(),
             dl_dir: String::new(),
@@ -481,7 +479,7 @@ impl eframe::App for App {
                         let y = rect.top() + t * rect.height();
                         ui.painter().line_segment(
                             [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
-                            egui::Stroke::new(1.5, Color32::from_rgba_unmultiplied(0, 229, 255, 26)),
+                            egui::Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(0, 229, 255, 26)),
                         );
                     }
                 }
@@ -831,31 +829,6 @@ impl App {
 }
 
 // ---------------------------------------------------------------- help tab
-
-const PLATFORMS: &[&str] = &[
-    "YouTube",
-    "YouTube Music",
-    "Vimeo",
-    "Twitter / X",
-    "Instagram",
-    "Facebook",
-    "TikTok",
-    "Twitch",
-    "Dailymotion",
-    "Reddit",
-    "SoundCloud",
-    "Bilibili",
-    "Rumble",
-    "VK",
-    "Odnoklassniki",
-    "Pinterest",
-    "Steam",
-    "Tumblr",
-    "Arte",
-    "Internet Archive",
-    "Bandcamp",
-    "Naver TV",
-];
 
 impl App {
     fn help_view(&self, ui: &mut egui::Ui) {

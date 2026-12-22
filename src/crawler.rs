@@ -241,7 +241,6 @@ pub struct Config {
 }
 
 pub struct Item {
-    pub request_url: String,
     pub final_url: String,
     pub hops: Vec<String>,
     pub ok: bool,
@@ -346,7 +345,6 @@ pub async fn process(
     depth: u32,
 ) -> Item {
     let mut item = Item {
-        request_url: url.clone(),
         final_url: url.clone(),
         hops: vec![],
         ok: false,
@@ -422,7 +420,7 @@ pub async fn process(
 
     if is_page || is_css {
         let text = String::from_utf8_lossy(&f.body).to_string();
-        let mut refs: Vec<Ref>;
+        let refs: Vec<Ref>;
         let mut base_tag = None;
         let resolve_base: Url = if is_page {
             let (r, bt) = html_refs(&text);
