@@ -47,7 +47,7 @@ struct Args {
     #[arg(long, default_value_t = 500)]
     max_pages: usize,
     /// Parallel requests
-    #[arg(short, long, default_value_t = 4)]
+    #[arg(long, default_value_t = 4)]
     concurrency: usize,
     /// Delay before each request, milliseconds (politeness)
     #[arg(long, default_value_t = 0)]
@@ -164,4 +164,22 @@ async fn cli_run() -> Result<()> {
         bail!("cancelled - partial copy kept in {}", summary.output.display());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_definition_is_consistent() {
+        Args::command().debug_assert();
+    }
+
+    #[test]
+    fn short_c_is_the_cookie_flag() {
+        let a = Args::try_parse_from(["offline-copy", "http://x/", "-c", "a=1"]).unwrap();
+        assert_eq!(a.cookie.as_deref(), Some("a=1"));
+        assert_eq!(a.concurrency, 4);
+    }
 }
