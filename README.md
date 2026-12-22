@@ -1,9 +1,26 @@
+<p align="center"><img src="docs/images/banner.svg" alt="Offline Copy: mirror a website into a folder that works offline" width="100%"></p>
+
 # offline-copy
 
 A Rust CLI + GUI that mirrors a website into a self-contained offline copy.
 Built for token/cookie-gated member areas (like a paid course vault): pass the
 entry link exactly as you received it and the session established by its
 redirect is carried through the entire crawl.
+
+| Feature | What it does |
+|---|---|
+| **Mirror** | Crawls same-host pages and their assets, with depth, page-count, host and path filters. Respects robots.txt by default. |
+| **Login capture** | Opens Chrome or Edge in an isolated incognito window, you log in, and the session cookies are copied into the app (GUI only). |
+| **Video download** | Swaps Vimeo/YouTube embeds for local MP4s while mirroring, or downloads a single video from the DOWNLOAD tab. Needs yt-dlp and ffmpeg. |
+| **Offline output** | Rewrites links to relative paths, saves the entry page as `index.html` and writes a run report next to it. |
+
+## Build
+
+```
+cargo build --release
+```
+
+Binary: `target\release\offline-copy.exe`
 
 ## GUI
 
@@ -34,13 +51,37 @@ sign-in) on the site, you log in normally, then press **DONE**. The session
 cookies — including HttpOnly ones — are pulled straight from the browser into
 the COOKIES field, ready for the crawl.
 
-## Build
+```mermaid
+sequenceDiagram
+    actor U as You
+    participant A as offline-copy
+    participant B as Chrome or Edge
+    participant S as Website
 
+    U->>A: Enter the site URL, click LOGIN+CAPTURE
+    A->>B: Start incognito with a temporary profile and a local debugging port
+    B->>S: Open the site URL
+    A->>B: Connect to DevTools on localhost
+    par You log in
+        U->>B: Log in as usual
+        B->>S: Submit login
+        S-->>B: Set session cookies
+    and The app polls until DONE, browser closed, or 10 minutes
+        loop About every 1.5 seconds
+            A->>B: Network.getCookies for the site URL
+            B-->>A: Cookies, including HttpOnly
+        end
+    end
+    U->>A: Press DONE
+    A->>B: Read the cookies one last time
+    B-->>A: Latest cookies
+    A->>B: Close the browser, delete the temporary profile
+    alt Cookies were captured
+        A-->>U: COOKIES field filled in
+    else None found
+        A-->>U: Error, no cookies were captured
+    end
 ```
-cargo build --release
-```
-
-Binary: `target\release\offline-copy.exe`
 
 ## CLI usage
 
@@ -70,17 +111,43 @@ Then open `output\index.html` in a browser — no internet needed.
 | `--include-host <HOST>` | mirror assets from this host too, repeatable |
 | `--include-path <SUB>` | only crawl paths containing SUB, repeatable |
 | `--exclude-path <SUB>` | skip paths containing SUB, repeatable |
-| `-d, --max-depth <N>` | max link depth for pages (default 4) |
+| `-m, --max-depth <N>` | max link depth for pages (default 4) |
 | `--max-pages <N>` | safety cap on pages (default 500) |
-| `-p, --concurrency <N>` | parallel requests (default 4) |
-| `--delay <MS>` | politeness delay per request |
+| `--concurrency <N>` | parallel requests (default 4) |
+| `--delay <MS>` | politeness delay after each batch of parallel requests |
 | `--ignore-robots` | bypass robots.txt (default: respected) |
 | `--with-videos` | download Vimeo/YouTube embeds, swap iframes for local players |
 | `--max-videos <N>` | cap video downloads |
 | `--ffmpeg <PATH>` | ffmpeg for merging (auto-detected from PATH otherwise) |
+| `-u, --user-agent <UA>` | User-Agent header (default `Mozilla/5.0 (compatible; offline-copy/0.1)`) |
 | `-q, --quiet` | errors + summary only |
 
 ## How it works
+
+```mermaid
+flowchart TD
+    start(["Entry URL"]) --> robots{"Entry path allowed by robots.txt?"}
+    robots -- "no" --> refused(["Stop with an error"])
+    robots -- "yes, or --ignore-robots" --> fetch
+
+    subgraph crawl ["1. Crawl, in parallel batches until the queue is empty"]
+        fetch["Fetch the next URLs with cookies, following redirects"]
+        fetch -- "ok" --> save["Save under the final URL's path"]
+        fetch -- "robots.txt block, network error, HTTP 4xx/5xx" --> fail["Record a failure"]
+        save -- "HTML or CSS" --> refs["Collect links and asset references"]
+        save -- "other asset" --> kept["Keep as is"]
+        refs --> filter{"Allowed host and path, within limits, new?"}
+        filter -- "yes, add to queue" --> fetch
+        filter -- "no" --> skip["Not fetched"]
+    end
+
+    crawl -- "no page saved" --> nothing(["Stop with an error"])
+    crawl -- "queue empty" --> pin["Pin the entry page as index.html"]
+    pin --> rewrite["2. Rewrite links in HTML and CSS to relative paths"]
+    rewrite -- "--with-videos" --> video["3. Download embeds with yt-dlp, swap iframes for local players"]
+    rewrite -- "no videos" --> report(["Write the report file and show the summary"])
+    video --> report
+```
 
 1. **Crawl** — fetches the entry URL, follows redirects manually (capturing
    every `Set-Cookie`, so token-entry links work), keeps a map of
@@ -97,6 +164,10 @@ Then open `output\index.html` in a browser — no internet needed.
 
 The entry page is always pinned to the output root as `index.html`, so the
 output folder has one obvious entry point.
+
+Pressing ABORT in the GUI stops the crawl after the current batch. The files
+saved so far are kept, but their links are not rewritten and no report file is
+written.
 
 ## Notes and limits
 
