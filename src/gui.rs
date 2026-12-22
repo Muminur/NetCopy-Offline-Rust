@@ -277,6 +277,20 @@ impl App {
         });
     }
 
+    fn abort(&mut self) {
+        if self.running {
+            self.stop.store(true, Ordering::Relaxed);
+            self.push_log("CANCELLED - stop requested...".into());
+        }
+    }
+
+    fn cancel_download(&mut self) {
+        if self.dl_running {
+            self.dl_stop.store(true, Ordering::Relaxed);
+            self.push_log("CANCELLED - download stop requested...".into());
+        }
+    }
+
     /// Dedicated single-video download (YouTube/Vimeo/any yt-dlp site).
     fn start_download(&mut self) {
         if self.busy() {
@@ -668,8 +682,7 @@ impl App {
                 self.start();
             }
             if theme::neon_button(ui, "ABORT", theme::MAGENTA, self.running).clicked() {
-                self.stop.store(true, Ordering::Relaxed);
-                self.push_log("CANCELLED - stop requested...".into());
+                self.abort();
             }
             if self.capturing {
                 if theme::neon_button(ui, "DONE", theme::LIME, true).clicked() {
@@ -821,8 +834,7 @@ impl App {
                 self.start_download();
             }
             if theme::neon_button(ui, "CANCEL", theme::MAGENTA, self.dl_running).clicked() {
-                self.dl_stop.store(true, Ordering::Relaxed);
-                self.push_log("CANCELLED - download stop requested...".into());
+                self.cancel_download();
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let status = if self.dl_running {
@@ -1036,14 +1048,24 @@ mod tests {
     fn texts(app: &mut App, size: Vec2) -> Vec<(String, Rect)> {
         let ctx = egui::Context::default();
         theme::apply(&ctx);
-        let mut out = Vec::new();
-        for _ in 0..3 {
-            let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)),
-                ..Default::default()
-            };
-            out = ctx.run(input, |ctx| app.show(ctx)).shapes;
-        }
+        frame(&ctx, size, vec![], |ctx| app.show(ctx));
+        frame(&ctx, size, vec![], |ctx| app.show(ctx));
+        frame(&ctx, size, vec![], |ctx| app.show(ctx))
+    }
+
+    /// Run one frame with the given input and return the texts it drew.
+    fn frame(
+        ctx: &egui::Context,
+        size: Vec2,
+        events: Vec<egui::Event>,
+        ui: impl FnOnce(&egui::Context),
+    ) -> Vec<(String, Rect)> {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)),
+            events,
+            ..Default::default()
+        };
+        let out = ctx.run(input, ui).shapes;
         out.into_iter()
             .filter_map(|c| match c.shape {
                 Shape::Text(t) => {
@@ -1109,5 +1131,73 @@ mod tests {
             let labels = ["Browse...", "MP3 (audio only)", "see HELP", "CANCEL", "downloading 100"];
             assert_fits(&mut app, size, &labels);
         }
+    }
+
+    /// Press and release the mouse on the last thing labelled `label`.
+    fn click(label: &str, mut show: impl FnMut(&egui::Context)) {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut texts = Vec::new();
+        for _ in 0..3 {
+            texts = frame(&ctx, SIZES[0], vec![], &mut show);
+        }
+        let at = texts.iter().rfind(|(t, _)| t == label).expect(label).1.center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(&ctx, SIZES[0], vec![egui::Event::PointerMoved(at)], &mut show);
+        frame(&ctx, SIZES[0], vec![button(true)], &mut show);
+        frame(&ctx, SIZES[0], vec![button(false)], &mut show);
+    }
+
+    #[test]
+    fn neon_button_reports_clicks_only_when_enabled() {
+        for enabled in [true, false] {
+            let mut clicked = false;
+            click("GO", |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    clicked |= theme::neon_button(ui, "GO", theme::CYAN, enabled).clicked();
+                });
+            });
+            assert_eq!(clicked, enabled, "enabled: {enabled}");
+        }
+    }
+
+    #[test]
+    fn greyed_out_buttons_do_nothing() {
+        let link = || "https://fake/video".to_string();
+        let idle = |tab| App { tab, url: link(), ..App::default() };
+        let busy = |tab| App { dl_running: true, dl_url: link(), ..idle(tab) };
+        for (mut app, label) in [
+            (idle(Tab::Download), "CANCEL"),
+            (idle(Tab::Mirror), "ABORT"),
+            (busy(Tab::Mirror), "ABORT"),
+            (busy(Tab::Mirror), "INITIATE"),
+            (busy(Tab::Mirror), "LOGIN+CAPTURE"),
+            (busy(Tab::Download), "DOWNLOAD"),
+        ] {
+            click(label, |ctx| app.show(ctx));
+            assert_eq!(app.log, Vec::<String>::new(), "{label}");
+            assert_eq!(app.error, None, "{label}");
+            assert!(!app.running && !app.capturing && app.rx.is_none(), "{label}");
+            assert!(!app.stop.load(Ordering::Relaxed), "{label}");
+            assert!(!app.dl_stop.load(Ordering::Relaxed), "{label}");
+        }
+    }
+
+    #[test]
+    fn cancel_and_abort_stop_a_running_operation() {
+        let mut app = App { tab: Tab::Download, dl_running: true, ..App::default() };
+        click("CANCEL", |ctx| app.show(ctx));
+        assert!(app.dl_stop.load(Ordering::Relaxed));
+        assert_eq!(app.log.len(), 1);
+
+        let mut app = App { running: true, ..App::default() };
+        click("ABORT", |ctx| app.show(ctx));
+        assert!(app.stop.load(Ordering::Relaxed));
+        assert_eq!(app.log.len(), 1);
     }
 }

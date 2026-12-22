@@ -171,7 +171,8 @@ pub fn paint_backdrop(ui: &Ui) {
     }
 }
 
-/// Custom neon button (Orbitron text). Returns the click response.
+/// Custom neon button (Orbitron text). Returns the click response; a disabled
+/// button never reports a click.
 pub fn neon_button(ui: &mut Ui, label: &str, accent: Color32, enabled: bool) -> egui::Response {
     let font = FontId::new(13.5, FontFamily::Name(FONT_HEAD.into()));
     let text_color = if enabled { TEXT } else { TEXT_WEAK };
@@ -180,7 +181,8 @@ pub fn neon_button(ui: &mut Ui, label: &str, accent: Color32, enabled: bool) -> 
         .layout_no_wrap(label.to_string(), font, text_color);
     let pad = Vec2::new(18.0, 9.0);
     let size = galley.size() + 2.0 * pad;
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
     let hovered = resp.hovered();
 
     let edge = if !enabled {
