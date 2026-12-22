@@ -21,6 +21,29 @@ lists over a thousand supported sites.
 | **Login capture** | Opens Chrome or Edge in an isolated incognito window, you log in, and the session cookies are copied into the app for mirroring (GUI only). |
 | **Offline output** | Rewrites links to relative paths, saves the entry page as `index.html` and writes a run report next to it. |
 
+## Screenshots
+
+<p align="center">
+  <img src="docs/images/mirror-running.png" width="100%" alt="MIRROR tab during a run: page and asset counters, a progress bar, the ABORT button and a live log of saved files"><br>
+  <em>Mirroring a site, with live progress</em>
+</p>
+
+<table>
+  <tr>
+    <td width="50%" align="center"><img src="docs/images/mirror-report.png" width="100%" alt="MIRROR tab after a run with RUN REPORT open: 11 pages, 10 assets and one page blocked by robots.txt"><br><em>Run report after a finished mirror</em></td>
+    <td width="50%" align="center"><img src="docs/images/offline-result.png" width="100%" alt="Home page of the mirrored demo site opened from disk, with its styles and images loaded"><br><em>The copy opened offline, from disk</em></td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><img src="docs/images/download-tab.png" width="100%" alt="DOWNLOAD tab with a YouTube link entered, quality choices, and yt-dlp and ffmpeg shown as READY"><br><em>Video downloader</em></td>
+    <td width="50%" align="center"><img src="docs/images/help-tab.png" width="100%" alt="HELP tab with tool status, supported video platforms and short how-to steps"><br><em>Built-in help and tool status</em></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center"><img src="docs/images/mirror-advanced.png" width="50%" alt="MIRROR tab with ADVANCED open: page depth, page limit, parallel requests, delay, headers, and host and path filters"><br><em>Advanced options</em></td>
+  </tr>
+</table>
+
+Screenshots show the app mirroring a small demo site served on localhost.
+
 ## Download videos
 
 The **DOWNLOAD** tab saves a video, or just its audio, from a link you paste.
