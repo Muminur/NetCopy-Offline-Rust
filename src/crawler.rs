@@ -33,10 +33,9 @@ pub enum Event {
     Finished(Result<String, String>),
 }
 
+/// Send a log line to whoever renders the run (CLI printer thread or GUI log).
+/// Nothing is printed here: the receiver is the only place that outputs lines.
 pub fn report_line(cfg: &Config, line: String) {
-    if !cfg.quiet {
-        println!("{line}");
-    }
     if let Some(tx) = &cfg.report {
         let _ = tx.send(Event::Line(line));
     }
@@ -235,7 +234,6 @@ pub struct Config {
     pub max_depth: u32,
     pub max_pages: usize,
     pub concurrency: usize,
-    pub quiet: bool,
     /// GUI/CLI progress stream
     pub report: Option<std::sync::mpsc::Sender<Event>>,
     /// cooperative cancellation
@@ -598,4 +596,44 @@ pub fn pin_entry(st: &mut State, entry_final_url: &str) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(report: Option<std::sync::mpsc::Sender<Event>>) -> Config {
+        Config {
+            out: PathBuf::new(),
+            primary_host: "site.test".into(),
+            allowed_hosts: vec!["site.test".into()],
+            include_paths: vec![],
+            exclude_paths: vec![],
+            max_depth: 4,
+            max_pages: 500,
+            concurrency: 4,
+            report,
+            stop: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// The GUI log is fed by the channel only: every line, once, in order.
+    #[test]
+    fn report_channel_gets_every_line_once_in_order() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cfg = cfg(Some(tx));
+        let sent: Vec<String> = (0..500).map(|i| format!("PAGE {i}")).collect();
+        for l in &sent {
+            report_line(&cfg, l.clone());
+        }
+        drop(cfg);
+        let got: Vec<String> = rx
+            .iter()
+            .map(|e| match e {
+                Event::Line(l) => l,
+                _ => panic!("unexpected event"),
+            })
+            .collect();
+        assert_eq!(got, sent);
+    }
 }

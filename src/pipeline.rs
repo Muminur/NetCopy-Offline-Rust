@@ -26,8 +26,6 @@ pub struct Params {
     pub with_videos: bool,
     pub max_videos: Option<usize>,
     pub ffmpeg: Option<String>,
-    /// suppress crawler stdout (CLI -q); report channel still gets events
-    pub quiet: bool,
 }
 
 #[derive(Default)]
@@ -172,7 +170,6 @@ pub async fn run(
         max_depth: params.max_depth,
         max_pages: params.max_pages,
         concurrency: params.concurrency.max(1),
-        quiet: params.quiet,
         report: report.clone(),
         stop: stop.clone(),
     });
@@ -254,7 +251,6 @@ pub async fn run(
             params.max_videos,
             params.ffmpeg.clone(),
             &report,
-            params.quiet,
             Some(stop.as_ref()),
         )
         .await?;

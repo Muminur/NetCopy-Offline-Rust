@@ -112,7 +112,6 @@ async fn cli_run() -> Result<()> {
         with_videos: args.with_videos,
         max_videos: args.max_videos,
         ffmpeg: args.ffmpeg.clone(),
-        quiet: args.quiet,
     };
 
     // live CLI output: pipeline events -> stdout (unless quiet)

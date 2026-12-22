@@ -189,7 +189,6 @@ impl App {
             } else {
                 Some(self.ffmpeg.trim().to_string())
             },
-            quiet: true,
         })
     }
 
@@ -267,9 +266,8 @@ impl App {
                 Err(p) => Err(anyhow::anyhow!("worker panicked: {p:?}")),
             };
             match result {
-                Ok(s) => {
-                    let _ = tx.send(Event::Finished(Ok(s.text())));
-                }
+                // a successful run already sent its own Finished event
+                Ok(_) => {}
                 Err(e) => {
                     let _ = tx.send(Event::Finished(Err(format!("{e:#}"))));
                 }
@@ -326,7 +324,6 @@ impl App {
                     audio_only,
                     ffmpeg,
                     &Some(tx.clone()),
-                    true,
                     &stop,
                 )
             }));

@@ -166,13 +166,9 @@ pub async fn process(
     max_videos: Option<usize>,
     ffmpeg_arg: Option<String>,
     report: &Option<std::sync::mpsc::Sender<Event>>,
-    quiet: bool,
     stop_flag: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Vec<String>> {
     let emit = |line: String| {
-        if !quiet {
-            println!("{line}");
-        }
         if let Some(tx) = report {
             let _ = tx.send(Event::Line(line));
         }
@@ -304,13 +300,9 @@ pub fn download_direct(
     audio_only: bool,
     ffmpeg_arg: Option<String>,
     report: &Option<std::sync::mpsc::Sender<Event>>,
-    quiet: bool,
     stop: &AtomicBool,
 ) -> Result<PathBuf> {
     let emit = |line: String| {
-        if !quiet {
-            println!("{line}");
-        }
         if let Some(tx) = report {
             let _ = tx.send(Event::Line(line));
         }
@@ -463,7 +455,6 @@ mod tests {
             false,
             Some(ffmpeg),
             &None,
-            true,
             &stop,
         )
         .expect("download failed");
