@@ -133,6 +133,7 @@ impl Robots {
                 found = true;
                 let text = String::from_utf8_lossy(&f.body);
                 let mut applies = false;
+                let mut in_agents = false; // several User-agent lines share one group
                 for line in text.lines() {
                     let line = line.split('#').next().unwrap_or("").trim();
                     if let Some((k, v)) = line.split_once(':') {
@@ -140,7 +141,11 @@ impl Robots {
                         let v = v.trim().to_string();
                         match k.as_str() {
                             "user-agent" => {
-                                applies = v == "*" || v.to_ascii_lowercase().contains("offline-copy")
+                                let ours =
+                                    v == "*" || v.to_ascii_lowercase().contains("offline-copy");
+                                applies = ours || (in_agents && applies);
+                                in_agents = true;
+                                continue;
                             }
                             "allow" if applies => rules.push((true, v)),
                             "disallow" if applies => {
@@ -150,6 +155,7 @@ impl Robots {
                             }
                             _ => {}
                         }
+                        in_agents = false;
                     }
                 }
             }

@@ -215,3 +215,20 @@ fn zero_concurrency_with_a_delay_still_finishes() {
     let read = mirror(&site, "/", &["--concurrency", "0", "--delay", "1"], &tmp);
     assert_has(&read("_offline-copy-report.txt"), &["pages: 3"]);
 }
+
+#[test]
+fn robots_group_with_several_user_agents_applies() {
+    let site = Server::start(|r| match r.target.as_str() {
+        "/robots.txt" => Response::ok(
+            "text/plain",
+            "User-agent: *\nUser-agent: somebot\nDisallow: /private\n\n\
+             User-agent: otherbot\nDisallow: /open\n",
+        ),
+        "/" => Response::html(r#"<a href="/private/a">a</a><a href="/open/b">b</a>"#),
+        _ => Response::html("x"),
+    });
+    let tmp = TempDir::new("robots");
+    let _ = mirror(&site, "/", &[], &tmp);
+    let asked: Vec<String> = site.requests().into_iter().map(|r| r.target).collect();
+    assert_eq!(asked, ["/robots.txt", "/", "/open/b"]);
+}
