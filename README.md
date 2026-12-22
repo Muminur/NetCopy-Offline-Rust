@@ -43,7 +43,8 @@ lists over a thousand supported sites.
   </tr>
 </table>
 
-Screenshots show the app mirroring a small demo site served on localhost.
+Screenshots show the app mirroring a small demo site served on localhost, and
+downloading Big Buck Bunny, an open-licensed film by the Blender Foundation.
 
 ## Download videos
 
