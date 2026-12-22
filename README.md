@@ -1,4 +1,4 @@
-<p align="center"><img src="docs/images/banner.svg" alt="Offline Copy: mirror a website into a folder that works offline" width="100%"></p>
+<p align="center"><img src="docs/images/banner.svg" alt="Offline Copy: Mirror websites. Download videos. Keep them offline." width="100%"></p>
 
 # offline-copy
 

@@ -20,7 +20,7 @@ W, H = 1280, 320
 ICON = 176          # icon edge length
 GAP = 52            # space between icon and text
 TITLE = "OFFLINE COPY"
-TAGLINE = "Mirror a website into a folder that works offline"
+TAGLINE = "Mirror websites. Download videos. Keep them offline."
 
 
 def load(name, **axes):
@@ -68,7 +68,7 @@ grid = "".join(f"M{x}.5 0V{H}" for x in range(40, W, 40)) + "".join(
 
 svg = f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" role="img" aria-labelledby="t d">
 <title id="t">Offline Copy</title>
-<desc id="d">{TAGLINE}. The app icon, a glowing cyan down arrow above a magenta bar, sits to the left of the name.</desc>
+<desc id="d">{TAGLINE} The app icon, a glowing cyan down arrow above a magenta bar, sits to the left of the name.</desc>
 <defs>
 <clipPath id="card"><rect width="{W}" height="{H}" rx="20"/></clipPath>
 <radialGradient id="fade" cx=".5" cy=".5" r=".6"><stop offset="0" stop-color="#fff" stop-opacity=".25"/><stop offset="1" stop-color="#fff"/></radialGradient>
