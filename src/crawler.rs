@@ -198,14 +198,12 @@ pub async fn fetch_once(
 
 pub struct Ref {
     pub attr: String,
-    pub quote: char,
     pub raw: String,
 }
 
 pub struct PageRec {
     pub file: String,
     pub final_url: String,
-    pub refs: Vec<Ref>,
     pub base_tag: Option<String>,
     pub is_css: bool,
 }
@@ -278,7 +276,6 @@ fn html_refs(html: &str) -> (Vec<Ref>, Option<String>) {
             c.get(0).unwrap().start(),
             Ref {
                 attr: c[1].to_ascii_lowercase(),
-                quote: '"',
                 raw: c[2].to_string(),
             },
         ));
@@ -288,7 +285,6 @@ fn html_refs(html: &str) -> (Vec<Ref>, Option<String>) {
             c.get(0).unwrap().start(),
             Ref {
                 attr: c[1].to_ascii_lowercase(),
-                quote: '\'',
                 raw: c[2].to_string(),
             },
         ));
@@ -315,7 +311,7 @@ fn css_refs(css: &str) -> Vec<String> {
         .collect()
 }
 
-fn base_href(tag: &str, page_url: &Url) -> Option<Url> {
+pub fn base_href(tag: &str, page_url: &Url) -> Option<Url> {
     let re = Regex::new(r#"(?i)href\s*=\s*("([^"]*)"|'([^']*)')"#).unwrap();
     let c = re.captures(tag)?;
     let raw = c
@@ -326,6 +322,9 @@ fn base_href(tag: &str, page_url: &Url) -> Option<Url> {
 }
 
 fn srcset_targets(val: &str) -> Vec<String> {
+    if val.contains("data:") {
+        return vec![]; // data URIs contain commas, so candidates can't be split
+    }
     val.split(',')
         .filter_map(|cand| {
             cand.split_whitespace()
@@ -433,7 +432,7 @@ pub async fn process(
         } else {
             refs = css_refs(&text)
                 .into_iter()
-                .map(|raw| Ref { attr: "cssurl".into(), quote: '"', raw })
+                .map(|raw| Ref { attr: "cssurl".into(), raw })
                 .collect();
             f.final_url.clone()
         };
@@ -469,7 +468,6 @@ pub async fn process(
         item.rec = Some(PageRec {
             file: rel,
             final_url: f.final_url.to_string(),
-            refs,
             base_tag,
             is_css,
         });

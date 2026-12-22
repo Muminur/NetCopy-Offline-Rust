@@ -71,3 +71,114 @@ fn quiet_cli_prints_no_page_lines() {
     assert_eq!(stdout_lines(&o), Vec::<String>::new());
     assert!(out.join("about.html").exists());
 }
+/// Mirror `site` from `entry` and return a reader for the saved files.
+fn mirror(site: &Server, entry: &str, extra: &[&str], tmp: &TempDir) -> impl Fn(&str) -> String {
+    let out = tmp.path().join("out");
+    let o = run_bounded(
+        offline_copy().arg(format!("{}{entry}", site.base)).args(extra).arg("-o").arg(&out),
+        LIMIT,
+    );
+    assert!(o.status.success(), "{o:?}");
+    move |p| std::fs::read_to_string(out.join(p)).unwrap_or_else(|e| panic!("{p}: {e}"))
+}
+
+#[track_caller]
+fn assert_has(text: &str, needles: &[&str]) {
+    for n in needles {
+        assert!(text.contains(n), "missing {n}\nin {text}");
+    }
+}
+
+#[test]
+fn links_to_unsaved_pages_point_at_the_live_site() {
+    let site = Server::start(|r| match r.target.as_str() {
+        "/robots.txt" => Response::ok("text/plain", "User-agent: *\nDisallow: /private/"),
+        "/" => Response::html(
+            r##"<a href="/private/secret.html">robots</a>
+<a href="missing.html?a=1&amp;b=2#frag">404</a>
+<a href="/level1">ok</a>
+<a href="https://other.invalid/x">off-host</a>
+<img src="//cdn.invalid/a.png">
+<img srcset="/gone.png 1x, /dot.png 2x">
+<img srcset="data:image/png;base64,AAAA 1x">
+<a href="#here">anchor</a> <a href="mailto:a@b.c">mail</a>
+<script>var data="/x"; el.src="/y";</script> prose href="/z"
+<link rel="stylesheet" href="/s.css">"##,
+        ),
+        "/level1" => Response::html(r#"<a href="level2">too deep</a>"#),
+        "/dot.png" => Response::ok("image/png", "x"),
+        "/s.css" => Response::ok("text/css", "a{background:url(gone.png)}b{background:url(#id)}"),
+        _ => Response::not_found(),
+    });
+    let tmp = TempDir::new("unsaved");
+    let read = mirror(&site, "/", &["-m", "1"], &tmp);
+    let b = &site.base;
+    let index = read("index.html");
+    assert_has(
+        &index,
+        &[
+            &format!(r#"href="{b}/private/secret.html""#),
+            &format!(r#"href="{b}/missing.html?a=1&amp;b=2#frag""#),
+            r#"href="level1/index.html""#,
+            r#"href="https://other.invalid/x""#,
+            r#"src="http://cdn.invalid/a.png""#,
+            &format!(r#"srcset="{b}/gone.png 1x, dot.png 2x""#),
+            r#"srcset="data:image/png;base64,AAAA 1x""#,
+            r##"href="#here""##,
+            r#"href="mailto:a@b.c""#,
+            r#"var data="/x"; el.src="/y";"#,
+            r#"prose href="/z""#,
+        ],
+    );
+    assert_has(&read("level1/index.html"), &[&format!(r#"href="{b}/level2""#)]);
+    assert_has(&read("s.css"), &[&format!("url({b}/gone.png)"), "url(#id)"]);
+}
+
+#[test]
+fn saved_links_keep_anchors_and_survive_odd_names() {
+    let site = Server::start(|r| match r.target.as_str() {
+        "/" => Response::html(
+            r#"<a href="/about.html#team">a</a> <a HREF = '/it%27s%20%231.html'>b</a>
+<a href="/sub/based.html">c</a>"#,
+        ),
+        "/about.html" | "/it%27s%20%231.html" => Response::html("<p>hi</p>"),
+        "/sub/based.html" => Response::html(
+            r#"<head><base href="/assets/"></head><img src="pic.png"><a href="nope.html">n</a>"#,
+        ),
+        "/assets/pic.png" => Response::ok("image/png", "x"),
+        _ => Response::not_found(),
+    });
+    let tmp = TempDir::new("odd");
+    let read = mirror(&site, "/", &[], &tmp);
+    assert_has(
+        &read("index.html"),
+        &[r#"href="about.html#team""#, "HREF = 'it%27s%20%231.html'"],
+    );
+    read("it's #1.html");
+    let based = read("sub/based.html");
+    assert_has(
+        &based,
+        &[r#"src="../assets/pic.png""#, &format!(r#"href="{}/assets/nope.html""#, site.base)],
+    );
+    assert!(!based.contains("<base"), "{based}");
+}
+
+/// The entry page moves to the root, so one link's new text can equal another
+/// link's old text; each must still be rewritten exactly once.
+#[test]
+fn rewritten_links_are_not_rewritten_again() {
+    let site = Server::start(|r| match r.target.as_str() {
+        "/docs/start.html" => {
+            Response::html(r#"<a href="/a.html">root</a> <a href="a.html">docs</a>"#)
+        }
+        "/a.html" => Response::html("root a"),
+        "/docs/a.html" => Response::html("docs a"),
+        _ => Response::not_found(),
+    });
+    let tmp = TempDir::new("chain");
+    let read = mirror(&site, "/docs/start.html", &[], &tmp);
+    assert_has(
+        &read("index.html"),
+        &[r#"<a href="a.html">root</a>"#, r#"<a href="docs/a.html">docs</a>"#],
+    );
+}

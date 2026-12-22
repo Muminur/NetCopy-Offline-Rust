@@ -110,7 +110,8 @@ pub fn local_rel(host_dir: Option<&str>, u: &Url, html: bool, mime_ext: Option<&
     prefixed(host_dir, join_file(&parts, &full))
 }
 
-/// Lexical relative link from one file to another (both posix-style relative paths).
+/// Lexical relative link from one file to another (both posix-style relative
+/// paths), percent-encoded for use in HTML attributes and CSS url().
 pub fn relative_link(from_file: &str, to_file: &str) -> String {
     let from_dir: Vec<&str> = match from_file.rsplit_once('/') {
         Some((d, _)) => d.split('/').filter(|s| !s.is_empty()).collect(),
@@ -129,10 +130,24 @@ pub fn relative_link(from_file: &str, to_file: &str) -> String {
     }
     out.extend_from_slice(&to[common..]);
     if out.is_empty() {
-        to.last().copied().unwrap_or("index.html").to_string()
+        encode_path(to.last().copied().unwrap_or("index.html"))
     } else {
-        out.join("/")
+        encode_path(&out.join("/"))
     }
+}
+
+/// Escape the characters that end a path or a quoted value. Non-ASCII stays
+/// readable; browsers handle it.
+fn encode_path(p: &str) -> String {
+    let mut s = String::with_capacity(p.len());
+    for c in p.chars() {
+        if c.is_ascii_control() || " \"#%&'(),;<>?`".contains(c) {
+            s.push_str(&format!("%{:02X}", c as u32));
+        } else {
+            s.push(c);
+        }
+    }
+    s
 }
 
 /// Resolve a raw reference against a base URL, filtering out non-mirrorable schemes.

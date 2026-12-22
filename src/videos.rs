@@ -639,7 +639,6 @@ mod tests {
         st.pages.push(crate::crawler::PageRec {
             file: "index.html".into(),
             final_url: "http://site.test/".into(),
-            refs: vec![],
             base_tag: None,
             is_css: false,
         });
