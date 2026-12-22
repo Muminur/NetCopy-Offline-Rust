@@ -2,17 +2,78 @@
 
 # offline-copy
 
-A Rust CLI + GUI that mirrors a website into a self-contained offline copy.
-Built for token/cookie-gated member areas (like a paid course vault): pass the
-entry link exactly as you received it and the session established by its
-redirect is carried through the entire crawl.
+Mirror a website into a self-contained offline copy, and download videos from
+major video sites such as YouTube, Vimeo, TikTok and X/Twitter. One Rust app:
+the GUI does both, and the CLI mirrors sites, including their embedded
+Vimeo/YouTube videos.
+
+Mirroring is built for token/cookie-gated member areas (like a paid course
+vault): pass the entry link exactly as you received it and the session
+established by its redirect is carried through the entire crawl. Video
+downloads are handled by [yt-dlp](https://github.com/yt-dlp/yt-dlp), which
+lists over a thousand supported sites.
 
 | Feature | What it does |
 |---|---|
-| **Mirror** | Crawls same-host pages and their assets, with depth, page-count, host and path filters. Respects robots.txt by default. |
-| **Login capture** | Opens Chrome or Edge in an isolated incognito window, you log in, and the session cookies are copied into the app (GUI only). |
-| **Video download** | Swaps Vimeo/YouTube embeds for local MP4s while mirroring, or downloads a single video from the DOWNLOAD tab. Needs yt-dlp and ffmpeg. |
+| **Website mirror** | Crawls same-host pages and their assets, with depth, page-count, host and path filters. Respects robots.txt by default. |
+| **Video downloader** | Paste a link from YouTube, Vimeo or another site yt-dlp supports and save it as video (up to 1080p, or best available) or as MP3 audio (GUI only). Needs yt-dlp and ffmpeg. |
+| **Embedded videos in mirrors** | Downloads the Vimeo/YouTube embeds on mirrored pages as MP4 files and swaps each one for a local player (`--with-videos`). Needs yt-dlp and ffmpeg. |
+| **Login capture** | Opens Chrome or Edge in an isolated incognito window, you log in, and the session cookies are copied into the app for mirroring (GUI only). |
 | **Offline output** | Rewrites links to relative paths, saves the entry page as `index.html` and writes a run report next to it. |
+
+## Download videos
+
+The **DOWNLOAD** tab saves a video, or just its audio, from a link you paste.
+
+**Supported sites.** Downloads are handled by yt-dlp, so the sites it supports
+are the sites you can use: YouTube, Vimeo, Dailymotion, Twitch, TikTok,
+Facebook, Instagram, X/Twitter, SoundCloud, Bilibili and many more. See
+[yt-dlp's full list](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md).
+Sites change often, so whether a given one works depends on your installed
+yt-dlp version; if a download fails, update yt-dlp first.
+
+**How to use it**
+
+1. Run `offline-copy.exe` with no arguments and open the **DOWNLOAD** tab.
+2. Paste the link into **VIDEO URL**.
+3. Choose a folder in **SAVE TO**, or leave it empty to use `downloads` in the
+   folder the app was started from.
+4. Pick a **QUALITY** (see below).
+5. Press **DOWNLOAD**. When it finishes, the path of the saved file is shown.
+
+| QUALITY | What you get |
+|---|---|
+| **best 1080p** (default) | The best video and audio up to 1080p, merged into one file |
+| **best available** | The best video and audio the site offers, with no resolution limit |
+| **MP3 (audio only)** | The audio track, converted to MP3 |
+
+Files are named after the video's title. The video container (MP4, WebM, MKV)
+depends on the formats the site provides.
+
+**Requirements.** yt-dlp and ffmpeg are separate programs and are not bundled.
+On Windows, install them with:
+
+```
+winget install yt-dlp.yt-dlp
+winget install Gyan.FFmpeg
+```
+
+Restart the app afterwards; the DOWNLOAD and HELP tabs show whether each one is
+`READY` or `MISSING`. yt-dlp is found on your PATH or as a Python module
+(`pip install yt-dlp`). ffmpeg is found on your PATH or in a few common install
+folders. Without ffmpeg, MP3 is unavailable and video falls back to formats
+that already include sound, which can mean lower quality.
+
+**Limits.** DRM-protected streams cannot be downloaded. Cookies from
+LOGIN+CAPTURE are used for mirroring only and are not passed to yt-dlp, so
+videos that require a login may not download.
+
+**From the command line.** The standalone downloader is GUI only. To save the
+Vimeo/YouTube videos embedded in a site, mirror it with `--with-videos`:
+
+```
+offline-copy "https://example.com" --with-videos
+```
 
 ## Build
 
@@ -34,11 +95,11 @@ The window has three tabs:
 
 - **MIRROR** — the full site mirroring flow: entry URL, output folder, cookies,
   video-embed grab, advanced options, live progress and a RUN REPORT.
-- **DOWNLOAD** — dedicated video downloader for YouTube, Vimeo, Twitter/X,
-  TikTok and 1000+ more platforms (powered by yt-dlp): pick a quality
-  (1080p / best / MP3 audio-only), a folder and press DOWNLOAD.
-- **HELP** — live system status (yt-dlp / ffmpeg detection with install
-  steps), the full supported-platforms list, and step-by-step guides.
+- **DOWNLOAD** — the video downloader: paste a link, pick a quality and a
+  folder, press DOWNLOAD (see [Download videos](#download-videos)).
+- **HELP** — system status (yt-dlp / ffmpeg detection with install steps),
+  popular supported platforms with a link to yt-dlp's full list, and
+  step-by-step guides.
 
 A shared neon log tracks every operation; Cancel/Abort is always available.
 The finished mirror opens from the output folder's `index.html`.
@@ -177,5 +238,5 @@ written.
 - Off-site links (Google Sheets, TradingView, payment pages...) remain
   absolute — they need internet when clicked.
 - Content behind expiring sessions: re-run while your session is valid.
-- Respect copyright: mirror only content you have legitimate access to, and
-  keep copies for personal use.
+- Respect copyright and each site's terms: mirror or download only content you
+  have the right to save, and keep copies for personal use.
