@@ -35,10 +35,11 @@ lists over a thousand supported sites.
   </tr>
   <tr>
     <td width="50%" align="center"><img src="docs/images/download-tab.png" width="100%" alt="DOWNLOAD tab with a YouTube link entered, quality choices, and yt-dlp and ffmpeg shown as READY"><br><em>Video downloader</em></td>
-    <td width="50%" align="center"><img src="docs/images/help-tab.png" width="100%" alt="HELP tab with tool status, supported video platforms and short how-to steps"><br><em>Built-in help and tool status</em></td>
+    <td width="50%" align="center"><img src="docs/images/download-running.png" width="100%" alt="DOWNLOAD tab during a download: 59.7% shown on the progress bar, the CANCEL button and yt-dlp's live log with speed and time left"><br><em>Downloading a video, with live progress</em></td>
   </tr>
   <tr>
-    <td colspan="2" align="center"><img src="docs/images/mirror-advanced.png" width="50%" alt="MIRROR tab with ADVANCED open: page depth, page limit, parallel requests, delay, headers, and host and path filters"><br><em>Advanced options</em></td>
+    <td width="50%" align="center"><img src="docs/images/mirror-advanced.png" width="100%" alt="MIRROR tab with ADVANCED open: page depth, page limit, parallel requests, delay, headers, and host and path filters"><br><em>Advanced options</em></td>
+    <td width="50%" align="center"><img src="docs/images/help-tab.png" width="100%" alt="HELP tab with tool status, supported video platforms and short how-to steps"><br><em>Built-in help and tool status</em></td>
   </tr>
 </table>
 
