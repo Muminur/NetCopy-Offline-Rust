@@ -48,7 +48,7 @@ pub struct App {
     dl_running: bool,
     dl_stop: Arc<AtomicBool>,
     dl_percent: Option<f32>,
-    dl_result: Option<String>,
+    dl_result: Option<(String, Color32)>,
 
     // shared
     tab: Tab,
@@ -138,7 +138,27 @@ fn parse_download_percent(line: &str) -> Option<f32> {
     None
 }
 
+/// Status text and colour for a run that ended with error `e`. The workers'
+/// "cancelled ..." errors mean the user stopped it, which is not a failure.
+fn error_status(e: &str) -> (String, Color32) {
+    match e.strip_prefix("cancelled") {
+        Some(rest) => (format!("CANCELLED{rest}"), theme::AMBER),
+        None => (format!("FAILED: {e}"), theme::RED),
+    }
+}
+
 impl App {
+    /// Log how a run that ended with error `e` ended and return its status.
+    fn log_error(&mut self, e: &str) -> (String, Color32) {
+        let status = error_status(e);
+        self.push_log(if e.starts_with("cancelled") {
+            status.0.clone()
+        } else {
+            format!("ERROR {e}")
+        });
+        status
+    }
+
     fn push_log(&mut self, line: String) {
         self.log.push(line);
         if self.log.len() > MAX_LOG_LINES {
@@ -417,12 +437,11 @@ impl App {
                     self.dl_percent = None;
                     match result {
                         Ok(p) => {
-                            self.dl_result = Some(p.clone());
+                            self.dl_result = Some((format!("saved to: {p}"), theme::LIME));
                             self.push_log(format!("saved: {p}"));
                         }
                         Err(e) => {
-                            self.push_log(format!("ERROR {e}"));
-                            self.dl_result = Some(format!("FAILED: {e}"));
+                            self.dl_result = Some(self.log_error(&e));
                         }
                     }
                 }
@@ -434,8 +453,7 @@ impl App {
                             self.summary = Some(t);
                         }
                         Err(e) => {
-                            self.push_log(format!("ERROR {e}"));
-                            self.summary = Some(format!("FAILED: {e}"));
+                            self.summary = Some(self.log_error(&e).0);
                         }
                     }
                 }
@@ -857,12 +875,9 @@ impl App {
             theme::neon_progress(ui, theme::CYAN, self.dl_percent);
         }
 
-        if let Some(r) = &self.dl_result {
-            let is_err = r.starts_with("FAILED:");
+        if let Some((text, color)) = &self.dl_result {
             ui.label(
-                RichText::new(if is_err { r.clone() } else { format!("saved to: {r}") })
-                    .color(if is_err { theme::RED } else { theme::LIME })
-                    .text_style(egui::TextStyle::Monospace),
+                RichText::new(text).color(*color).text_style(egui::TextStyle::Monospace),
             );
         }
     }
@@ -1186,6 +1201,38 @@ mod tests {
             assert!(!app.stop.load(Ordering::Relaxed), "{label}");
             assert!(!app.dl_stop.load(Ordering::Relaxed), "{label}");
         }
+    }
+
+    /// Deliver `event` to a running app; return it and the texts it then shows.
+    fn shown_after(event: Event, tab: Tab) -> (App, Vec<String>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(event).unwrap();
+        let mut app = App { tab, rx: Some(rx), dl_running: true, ..App::default() };
+        let texts = texts(&mut app, SIZES[0]).into_iter().map(|(t, _)| t).collect();
+        (app, texts)
+    }
+
+    #[test]
+    fn a_cancelled_download_is_not_shown_as_failed() {
+        let (app, texts) = shown_after(Event::DownloadDone(Err("cancelled".into())), Tab::Download);
+        assert!(texts.iter().any(|t| t == "CANCELLED"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("FAILED") || t.contains("ERROR")), "{texts:?}");
+        assert_eq!(app.log, ["CANCELLED"]);
+        assert_eq!(app.dl_result.unwrap().1, theme::AMBER);
+
+        let e = "ERROR: no such video";
+        let (app, texts) = shown_after(Event::DownloadDone(Err(e.into())), Tab::Download);
+        assert!(texts.iter().any(|t| t == "FAILED: ERROR: no such video"), "{texts:?}");
+        assert_eq!(app.log, ["ERROR ERROR: no such video"]);
+        assert_eq!(app.dl_result.unwrap().1, theme::RED);
+    }
+
+    #[test]
+    fn a_mirror_aborted_before_the_first_page_is_not_shown_as_failed() {
+        let e = "cancelled before anything was saved";
+        let (app, _) = shown_after(Event::Finished(Err(e.into())), Tab::Mirror);
+        assert_eq!(app.log, ["CANCELLED before anything was saved"]);
+        assert_eq!(app.summary.as_deref(), Some("CANCELLED before anything was saved"));
     }
 
     #[test]
