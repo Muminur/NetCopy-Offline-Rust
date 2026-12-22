@@ -4,6 +4,7 @@ mod gui;
 mod icon;
 mod mapper;
 mod pipeline;
+mod procrun;
 mod rewrite;
 mod theme;
 mod videos;

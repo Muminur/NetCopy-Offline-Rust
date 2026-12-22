@@ -248,6 +248,7 @@ pub async fn run(
         send(&report, Event::Phase("downloading videos"));
         videos_warnings = crate::videos::process(
             &st,
+            None,
             params.max_videos,
             params.ffmpeg.clone(),
             &report,
@@ -266,7 +267,8 @@ pub async fn run(
         rewritten,
         failures: st.failures.clone(),
         videos_warnings,
-        cancelled: false,
+        // ABORT during the video phase: the mirror itself is complete
+        cancelled: stop.load(Ordering::Relaxed),
     };
 
     let report_text = format!(

@@ -1,11 +1,12 @@
 use anyhow::{bail, Result};
 use regex::Regex;
-use std::io::BufRead;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::{Command, ExitStatus};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::crawler::{Event, State};
 use crate::mapper;
+use crate::procrun::{run_streamed, Outcome};
 
 pub struct Embed {
     pub provider: &'static str,
@@ -138,6 +139,39 @@ pub fn find_ffmpeg_sync() -> Option<String> {
     None
 }
 
+/// Run yt-dlp, forwarding the lines worth showing. Returns its exit status and
+/// last ERROR line, or None when cancelled.
+fn run_ytdlp(
+    cmd: &mut Command,
+    stop: &AtomicBool,
+    emit: &dyn Fn(String),
+) -> std::io::Result<Option<(ExitStatus, String)>> {
+    let mut last_error = String::new();
+    let outcome = run_streamed(cmd, stop, |line| {
+        if line.starts_with("ERROR:") {
+            last_error = line.clone();
+        }
+        let interesting = line.starts_with("[download]")
+            || line.starts_with("[Merger]")
+            || line.starts_with("[ExtractAudio]")
+            || line.starts_with("Destination:")
+            || line.starts_with("WARNING")
+            || line.starts_with("ERROR");
+        if interesting {
+            emit(line);
+        }
+    })?;
+    Ok(match outcome {
+        Outcome::Exited(status) => Some((status, last_error)),
+        Outcome::Cancelled => None,
+    })
+}
+
+/// A literal path for a yt-dlp option that takes an output template.
+fn template_path(p: &Path) -> String {
+    p.to_string_lossy().replace('%', "%%")
+}
+
 fn iframe_rewrite_regex(provider: &str, id: &str) -> Option<Regex> {
     match provider {
         "vimeo" => Some(
@@ -163,10 +197,11 @@ fn iframe_rewrite_regex(provider: &str, id: &str) -> Option<Regex> {
 /// Embeds that fail are left untouched.
 pub async fn process(
     st: &State,
+    ytdlp: Option<Vec<String>>, // default: auto-detect
     max_videos: Option<usize>,
     ffmpeg_arg: Option<String>,
     report: &Option<std::sync::mpsc::Sender<Event>>,
-    stop_flag: Option<&std::sync::atomic::AtomicBool>,
+    stop_flag: Option<&AtomicBool>,
 ) -> Result<Vec<String>> {
     let emit = |line: String| {
         if let Some(tx) = report {
@@ -179,7 +214,7 @@ pub async fn process(
     }
     emit(format!("found {} video embed(s)", embeds.len()));
 
-    let Some(prog) = find_ytdlp_sync() else {
+    let Some(prog) = ytdlp.or_else(find_ytdlp_sync) else {
         let mut warnings = vec![];
         for e in &embeds {
             warnings.push(format!("embed left as-is (yt-dlp not found): {} {}", e.provider, e.id));
@@ -190,6 +225,9 @@ pub async fn process(
     let cap = max_videos.unwrap_or(usize::MAX);
     let mut warnings = Vec::new();
     let mut done = 0usize;
+    let mut saved = 0usize;
+    let never = AtomicBool::new(false);
+    let stop = stop_flag.unwrap_or(&never);
 
     let ffmpeg = match ffmpeg_arg {
         Some(f) => Some(f),
@@ -201,7 +239,7 @@ pub async fn process(
         warnings.push(w);
     }
 
-    for (i, e) in embeds.iter().enumerate() {
+    'embeds: for (i, e) in embeds.iter().enumerate() {
         if done >= cap {
             warnings.push(format!(
                 "embed skipped (--max-videos {}): {} {}",
@@ -216,14 +254,14 @@ pub async fn process(
         let dest = dest_dir.join(&fname);
 
         let mut ok = false;
+        let mut cancelled = false;
+        let mut error = String::new();
         for _attempt in 0..2 {
-            if let Some(stop) = &stop_flag {
-                if stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    warnings.push(format!("cancelled before: {} {}", e.provider, e.id));
-                    break;
-                }
+            if stop.load(Ordering::Relaxed) {
+                cancelled = true;
+                break;
             }
-            let mut cmd = tokio::process::Command::new(&prog[0]);
+            let mut cmd = Command::new(&prog[0]);
             cmd.args(&prog[1..]);
             cmd.args([
                 "--referer",
@@ -233,7 +271,7 @@ pub async fn process(
                 "--merge-output-format",
                 "mp4",
                 "--no-mtime",
-                "--no-progress",
+                "--newline",
                 "--retries",
                 "3",
             ]);
@@ -241,35 +279,49 @@ pub async fn process(
                 cmd.args(["--ffmpeg-location", ff]);
             }
             cmd.args(["-o"]);
-            cmd.arg(&dest);
+            cmd.arg(template_path(&dest));
             cmd.arg(&e.src);
             emit(format!("VIDEO {:02}/{} {} {}", i + 1, embeds.len(), e.provider, e.id));
-            match cmd.status().await {
-                Ok(s) if s.success() && dest.exists() => {
+            match tokio::task::block_in_place(|| run_ytdlp(&mut cmd, stop, &emit)) {
+                Ok(Some((s, _))) if s.success() && dest.exists() => {
                     ok = true;
                     break;
                 }
-                _ => continue,
+                Ok(Some((s, last))) if last.is_empty() => error = format!("yt-dlp: {s}"),
+                Ok(Some((_, last))) => error = last,
+                Ok(None) => {
+                    cancelled = true;
+                    break;
+                }
+                Err(err) => error = format!("failed to start yt-dlp: {err}"),
             }
         }
 
         if !ok {
-            warnings.push(format!("download failed: {} {}", e.provider, e.id));
-            // clean up un-merged stream files left behind (e.g. missing ffmpeg)
-            let prefix = dest
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default();
+            if !cancelled {
+                warnings.push(format!("download failed: {} {} ({error})", e.provider, e.id));
+            }
+            // clean up partial and un-merged stream files left behind
+            // ("<stem>.mp4.part", "<stem>.f137.mp4", ...)
+            let prefix = format!("{:02}-{}-{}.", i + 1, e.provider, e.id);
             if let Ok(entries) = std::fs::read_dir(&dest_dir) {
                 for entry in entries.flatten() {
                     let name = entry.file_name().to_string_lossy().to_string();
-                    if name.starts_with(&prefix) && name != prefix {
+                    if name.starts_with(&prefix) && name != fname {
                         std::fs::remove_file(entry.path()).ok();
                     }
                 }
             }
+            if cancelled {
+                warnings.push(format!(
+                    "video downloads cancelled ({saved} of {} done)",
+                    embeds.len()
+                ));
+                break 'embeds;
+            }
             continue;
         }
+        saved += 1;
 
         // swap every occurrence of this embed on every page that has it
         let re = iframe_rewrite_regex(e.provider, &e.id);
@@ -302,18 +354,32 @@ pub fn download_direct(
     report: &Option<std::sync::mpsc::Sender<Event>>,
     stop: &AtomicBool,
 ) -> Result<PathBuf> {
-    let emit = |line: String| {
-        if let Some(tx) = report {
-            let _ = tx.send(Event::Line(line));
-        }
-    };
-
     if !url.starts_with("http://") && !url.starts_with("https://") {
         bail!("the link must start with http:// or https://");
     }
 
     let Some(prog) = find_ytdlp_sync() else {
         bail!("yt-dlp is not installed - run: pip install yt-dlp");
+    };
+    download_with(&prog, url, out_dir, max_height, audio_only, ffmpeg_arg, report, stop)
+}
+
+/// `download_direct` with the yt-dlp command given by the caller.
+#[allow(clippy::too_many_arguments)]
+fn download_with(
+    prog: &[String],
+    url: &str,
+    out_dir: &Path,
+    max_height: Option<u32>,
+    audio_only: bool,
+    ffmpeg_arg: Option<String>,
+    report: &Option<std::sync::mpsc::Sender<Event>>,
+    stop: &AtomicBool,
+) -> Result<PathBuf> {
+    let emit = |line: String| {
+        if let Some(tx) = report {
+            let _ = tx.send(Event::Line(line));
+        }
     };
 
     let ffmpeg = match ffmpeg_arg {
@@ -340,10 +406,20 @@ pub fn download_direct(
         (false, None, None) => "b/bv*+ba/b".to_string(),
     };
 
-    let mut cmd = std::process::Command::new(&prog[0]);
+    // yt-dlp appends the final path (after merging / audio extraction) to this
+    static RUN: AtomicUsize = AtomicUsize::new(0);
+    let path_file = std::env::temp_dir().join(format!(
+        "offline-copy-path-{}-{}.txt",
+        std::process::id(),
+        RUN.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_file(&path_file);
+
+    let mut cmd = Command::new(&prog[0]);
     cmd.args(&prog[1..]);
     cmd.args([
         "--newline",
+        "--no-playlist", // a video link that also names a playlist means the video
         "--no-mtime",
         "--retries",
         "5",
@@ -351,7 +427,9 @@ pub fn download_direct(
         &fmt,
         "-o",
     ]);
-    cmd.arg(out_dir.join("%(title).100B.%(ext)s"));
+    cmd.arg(Path::new(&template_path(out_dir)).join("%(title).100B.%(ext)s"));
+    cmd.args(["--print-to-file", "after_move:filepath"]);
+    cmd.arg(template_path(&path_file));
     if audio_only {
         cmd.args(["-x", "--audio-format", "mp3", "--audio-quality", "0"]);
     }
@@ -359,51 +437,28 @@ pub fn download_direct(
         cmd.args(["--ffmpeg-location", ff]);
     }
     cmd.arg(url);
-    cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::piped());
 
     emit(format!("downloading: {url}"));
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
+    let outcome = run_ytdlp(&mut cmd, stop, &emit);
+    let reported = std::fs::read_to_string(&path_file).ok().and_then(|t| {
+        t.lines().rev().find(|l| !l.trim().is_empty()).map(|l| PathBuf::from(l.trim_end()))
+    });
+    let _ = std::fs::remove_file(&path_file);
+    let (status, last_error) = match outcome {
+        Ok(Some(done)) => done,
+        Ok(None) => bail!("cancelled"),
         Err(e) => bail!("failed to start yt-dlp: {e}"),
     };
-    let stderr = child.stderr.take().unwrap();
-    let reader = std::io::BufReader::new(stderr);
-    let mut last_error = String::new();
-
-    for line in reader.lines() {
-        if stop.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("cancelled");
-        }
-        let Ok(line) = line else { break };
-        if line.starts_with("ERROR:") {
-            last_error = line.clone();
-        }
-        let interesting = line.starts_with("[download]")
-            || line.starts_with("[Merger]")
-            || line.starts_with("[ExtractAudio]")
-            || line.starts_with("Destination:")
-            || line.starts_with("WARNING")
-            || line.starts_with("ERROR");
-        if interesting {
-            emit(line);
-        }
-    }
-    let status = child.wait()?;
     if !status.success() {
-        bail!(
-            "{}",
-            if last_error.is_empty() {
-                format!("yt-dlp failed ({status})")
-            } else {
-                last_error
-            }
-        );
+        if last_error.is_empty() {
+            bail!("yt-dlp failed ({status})");
+        }
+        bail!("{last_error}");
     }
-
-    // newest finished file in the folder
+    if let Some(p) = reported.filter(|p| p.is_file()) {
+        return Ok(p);
+    }
+    // no path reported: newest finished file in the folder
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
     for entry in std::fs::read_dir(out_dir)?.flatten() {
         let p = entry.path();
@@ -421,10 +476,7 @@ pub fn download_direct(
         }
     }
     match best {
-        Some((_, p)) => {
-            emit(format!("saved: {}", p.display()));
-            Ok(p)
-        }
+        Some((_, p)) => Ok(p),
         None => bail!(
             "download finished but no file was found in {}",
             out_dir.display()
@@ -435,31 +487,251 @@ pub fn download_direct(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{mpsc, Arc};
+    use std::time::{Duration, Instant};
 
-    /// Real download of a tiny public video; requires network + yt-dlp.
-    /// Set OFFLINE_COPY_FFMPEG to a ffmpeg.exe path for the full merge path.
+    fn fake_ytdlp() -> Vec<String> {
+        // target/debug/deps/<test>.exe -> target/debug/examples/fake_ytdlp.exe
+        let exe = std::env::current_exe().unwrap();
+        let p = exe.parent().unwrap().parent().unwrap().join("examples").join("fake_ytdlp.exe");
+        assert!(p.exists(), "{} missing - run plain `cargo test`", p.display());
+        vec![p.to_string_lossy().to_string()]
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let p = std::env::temp_dir()
+            .join(format!("offline-copy-unit-{}-{n}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    struct Run {
+        lines: mpsc::Receiver<Event>,
+        result: mpsc::Receiver<Result<PathBuf>>,
+        stop: Arc<AtomicBool>,
+    }
+
+    /// Start a download on its own thread so a hang fails the test instead of
+    /// blocking it.
+    fn start(mode: &str, dir: &Path) -> Run {
+        let (tx, lines) = mpsc::channel();
+        let (rtx, result) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (url, dir, stop2) = (format!("https://fake/{mode}"), dir.to_path_buf(), stop.clone());
+        std::thread::spawn(move || {
+            let r = download_with(
+                &fake_ytdlp(),
+                &url,
+                &dir,
+                None,
+                false,
+                Some("ffmpeg".into()),
+                &Some(tx),
+                &stop2,
+            );
+            let _ = rtx.send(r);
+        });
+        Run { lines, result, stop }
+    }
+
+    fn finish(run: &Run) -> Result<PathBuf> {
+        run.result.recv_timeout(Duration::from_secs(20)).expect("download did not return")
+    }
+
+    fn log(run: &Run) -> Vec<String> {
+        run.lines
+            .try_iter()
+            .filter_map(|e| match e {
+                Event::Line(l) => Some(l),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn wait_for(p: &Path) {
+        let t = Instant::now();
+        while !p.exists() {
+            assert!(t.elapsed() < Duration::from_secs(20), "{} never appeared", p.display());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn assert_no_heartbeat(file: &Path) {
+        std::thread::sleep(Duration::from_millis(200));
+        let a = std::fs::read_to_string(file).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let b = std::fs::read_to_string(file).unwrap();
+        assert_eq!(a, b, "the downloader is still running");
+    }
+
     #[test]
-    #[ignore = "run manually: cargo test -- --ignored"]
-    fn direct_download_youtube() {
-        let Ok(ffmpeg) = std::env::var("OFFLINE_COPY_FFMPEG") else {
-            eprintln!("skipping: set OFFLINE_COPY_FFMPEG to a ffmpeg.exe path to run this test");
-            return;
-        };
-        let dir = std::env::temp_dir().join("offline-copy-dl-test");
+    fn progress_arrives_and_large_output_does_not_stall() {
+        let dir = temp_dir("flood");
+        let run = start("flood", &dir);
+        assert_eq!(finish(&run).unwrap(), dir.join("clip.mp4"));
+        let log = log(&run);
+        let got: Vec<&str> =
+            log.iter().filter(|l| l.contains("% of")).map(|l| l.as_str()).collect();
+        let want: Vec<String> = ["10.0", "20.0", "30.0", "60.0", "100.0"]
+            .iter()
+            .map(|p| format!("[download]  {p}% of 1.00MiB"))
+            .collect();
+        assert_eq!(got, want);
+        assert!(log.iter().any(|l| l == "WARNING: something minor"), "{log:?}");
         let _ = std::fs::remove_dir_all(&dir);
-        let stop = AtomicBool::new(false);
-        let p = download_direct(
-            "https://www.youtube.com/watch?v=jNQXAC9IVRw",
-            &dir,
-            None,
-            false,
-            Some(ffmpeg),
-            &None,
-            &stop,
-        )
-        .expect("download failed");
-        assert!(p.exists());
-        assert!(std::fs::metadata(&p).unwrap().len() > 10_000);
+    }
+
+    #[test]
+    fn cancel_stops_a_silent_download_and_its_children() {
+        let dir = temp_dir("cancel");
+        let beat = dir.join("heartbeat.txt");
+        let run = start("hang", &dir);
+        wait_for(&beat);
+        let t = Instant::now();
+        run.stop.store(true, Ordering::Relaxed);
+        let e = finish(&run).unwrap_err();
+        assert_eq!(e.to_string(), "cancelled");
+        assert!(t.elapsed() < Duration::from_secs(3), "took {:?}", t.elapsed());
+        assert_no_heartbeat(&beat);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_exit_reports_the_error_line() {
+        let dir = temp_dir("fail");
+        let e = finish(&start("fail", &dir)).unwrap_err();
+        assert_eq!(e.to_string(), "ERROR: no such video");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_path_is_the_one_ytdlp_reports() {
+        // a directory name with % must survive the output template
+        let dir = temp_dir("skip 100%");
+        std::fs::write(dir.join("clip.mp4"), "old download").unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        std::fs::write(dir.join("newer-unrelated.txt"), "x").unwrap();
+        assert_eq!(finish(&start("skip", &dir)).unwrap(), dir.join("clip.mp4"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_video_url_inside_a_playlist_fetches_one_video() {
+        let dir = temp_dir("args");
+        let run = start("args", &dir);
+        // no path reported: falls back to the newest file
+        assert_eq!(finish(&run).unwrap(), dir.join("clip.mp4"));
+        let log = log(&run);
+        assert!(log.iter().any(|l| l.contains(" --no-playlist ")), "{log:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn state_with_embeds(out: &Path, ids: &[&str]) -> State {
+        let mut st = crate::crawler::new_state(out.to_path_buf());
+        let html: String = ids
+            .iter()
+            .map(|id| format!(r#"<iframe src="https://www.youtube.com/embed/{id}"></iframe>"#))
+            .collect();
+        std::fs::write(out.join("index.html"), html).unwrap();
+        st.pages.push(crate::crawler::PageRec {
+            file: "index.html".into(),
+            final_url: "http://site.test/".into(),
+            refs: vec![],
+            base_tag: None,
+            is_css: false,
+        });
+        st
+    }
+
+    #[test]
+    fn abort_stops_embed_downloads_and_their_children() {
+        let dir = temp_dir("embed-abort");
+        let beat = dir.join("videos").join("heartbeat.txt");
+        let st = state_with_embeds(&dir, &["hang-0001", "hang-0002"]);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (stop2, (tx, rx)) = (stop.clone(), mpsc::channel());
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let r = rt.block_on(process(
+                &st,
+                Some(fake_ytdlp()),
+                None,
+                Some("ffmpeg".into()),
+                &None,
+                Some(&stop2),
+            ));
+            let _ = tx.send(r);
+        });
+        wait_for(&beat);
+        stop.store(true, Ordering::Relaxed);
+        let warnings = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("abort was ignored while a video was downloading")
+            .unwrap();
+        assert_eq!(warnings, ["video downloads cancelled (0 of 2 done)"]);
+        assert_no_heartbeat(&beat);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn failed_embed_reports_why_and_leaves_no_fragments() {
+        let dir = temp_dir("embed-fail");
+        let st = state_with_embeds(&dir, &["fail-0001"]);
+        let w = process(&st, Some(fake_ytdlp()), None, Some("ffmpeg".into()), &None, None)
+            .await
+            .unwrap();
+        assert_eq!(w, ["download failed: youtube fail-0001 (ERROR: no such video)"]);
+        assert_eq!(std::fs::read_dir(dir.join("videos")).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Real downloads of a Creative Commons clip (Big Buck Bunny, 144p); needs
+    /// network plus yt-dlp and ffmpeg on PATH.
+    #[test]
+    #[ignore = "run manually: cargo test -- --ignored --nocapture"]
+    fn direct_download_youtube() {
+        let dir = temp_dir("real 100%");
+        let get = |audio: bool| {
+            let (tx, rx) = mpsc::channel();
+            let printer = std::thread::spawn(move || {
+                let t = Instant::now();
+                let mut progress: Vec<Duration> = Vec::new();
+                for e in rx {
+                    if let Event::Line(l) = e {
+                        println!("{:7.2}s {l}", t.elapsed().as_secs_f32());
+                        if l.contains("% of") {
+                            progress.push(t.elapsed());
+                        }
+                    }
+                }
+                progress
+            });
+            let path = download_direct(
+                "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+                &dir,
+                Some(144),
+                audio,
+                None,
+                &Some(tx),
+                &AtomicBool::new(false),
+            )
+            .expect("download failed");
+            println!("         => {}", path.display());
+            assert!(std::fs::metadata(&path).unwrap().len() > 10_000);
+            (path, printer.join().unwrap())
+        };
+        let (video, progress) = get(false);
+        assert!(progress.len() > 5, "only {} progress lines", progress.len());
+        assert!(progress.last() > progress.first(), "progress arrived all at once");
+
+        // already there: the existing file is named, not the newest one
+        std::fs::write(dir.join("newer.txt"), "x").unwrap();
+        assert_eq!(get(false).0, video);
+        // the path after extraction, not the intermediate audio file
+        assert_eq!(get(true).0.extension().unwrap(), "mp3");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
