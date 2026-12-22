@@ -404,7 +404,7 @@ pub async fn process(
     let f = match fetch_once(client, cookies, &url).await {
         Ok(f) => f,
         Err(e) => {
-            item.error = Some(format!("{url}: {e}"));
+            item.error = Some(format!("{url}: {e:#}"));
             return item;
         }
     };
@@ -514,6 +514,23 @@ pub async fn process(
     item
 }
 
+/// Run `work`, but give up on it (None) as soon as `stop` is set, so ABORT
+/// does not have to wait for a slow or silent server.
+pub async fn unless_stopped<T>(
+    stop: &AtomicBool,
+    work: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    let stopped = async {
+        while !stop.load(Ordering::Relaxed) {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    tokio::select! {
+        out = work => Some(out),
+        _ = stopped => None,
+    }
+}
+
 /// Take the next URLs to fetch in parallel, never more pages than the
 /// max-pages cap still allows. Empty only when nothing is left to do.
 pub fn next_batch(st: &mut State, cfg: &Config) -> Vec<(String, u32, bool)> {
@@ -544,7 +561,7 @@ pub async fn crawl(
     st: &mut State,
 ) {
     let mut round = 0;
-    while !st.queue.is_empty() {
+    loop {
         if cfg.stop.load(Ordering::Relaxed) {
             st.cancelled = true;
             report_line(&cfg, "CANCELLED - finishing up".into());
@@ -563,7 +580,9 @@ pub async fn crawl(
         for (u, d, _p) in batch {
             futs.push(process(client, cookies, &cfg, robots.as_ref(), u, d));
         }
-        let items = futures::future::join_all(futs).await;
+        let Some(items) = unless_stopped(&cfg.stop, futures::future::join_all(futs)).await else {
+            continue; // the check at the top of the loop ends the crawl
+        };
         for it in items {
             merge(st, it, &cfg);
         }

@@ -2,6 +2,7 @@ use anyhow::{bail, Context, Result};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use url::Url;
 
 use crate::crawler::{self, Config as CrawlConfig, Cookies, Event, Robots};
@@ -101,10 +102,16 @@ fn parse_headers(raw: &[String]) -> Result<reqwest::header::HeaderMap> {
     Ok(map)
 }
 
-pub fn build_client(params: &Params) -> Result<reqwest::Client> {
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Longest silence from a server, not a limit on the whole download.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn client_with(params: &Params, connect: Duration, idle: Duration) -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .user_agent(&params.user_agent)
         .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(connect)
+        .read_timeout(idle)
         .build()?)
 }
 
@@ -139,7 +146,7 @@ pub async fn run(
     std::fs::create_dir_all(&out)?;
 
     send(&report, Event::Phase("checking robots.txt"));
-    let client = build_client(&params)?;
+    let client = client_with(&params, CONNECT_TIMEOUT, IDLE_TIMEOUT)?;
     // what may be crawled is also what may see the user's cookies and headers
     let mut allowed_hosts = vec![host.clone()];
     allowed_hosts.extend(crawler::www_twin(&entry));
@@ -153,7 +160,10 @@ pub async fn run(
     let robots = if params.ignore_robots {
         None
     } else {
-        let rb = Robots::fetch(&client, &cookies, &entry).await;
+        let fetch = Robots::fetch(&client, &cookies, &entry);
+        let Some(rb) = crawler::unless_stopped(&stop, fetch).await else {
+            bail!("cancelled before anything was saved");
+        };
         if !rb.allows(entry.path()) {
             bail!(
                 "robots.txt disallows {} — if this is your own content, pass --ignore-robots",
@@ -183,17 +193,24 @@ pub async fn run(
     send(&report, Event::Phase("crawling"));
     if params.delay > 0 {
         // simple serial politeness mode
-        while !st.queue.is_empty() {
+        loop {
             if stop.load(Ordering::Relaxed) {
                 st.cancelled = true;
                 break;
             }
             let batch = crawler::next_batch(&mut st, &cfg);
+            if batch.is_empty() {
+                break;
+            }
             let mut futs = Vec::with_capacity(batch.len());
             for (u, d, _p) in batch {
                 futs.push(crawler::process(&client, &cookies, &cfg, robots.as_ref(), u, d));
             }
-            for it in futures::future::join_all(futs).await {
+            let work = futures::future::join_all(futs);
+            let Some(items) = crawler::unless_stopped(&stop, work).await else {
+                continue; // the check at the top of the loop ends the crawl
+            };
+            for it in items {
                 crawler::merge(&mut st, it, &cfg);
             }
             tokio::time::sleep(std::time::Duration::from_millis(params.delay)).await;
@@ -209,6 +226,9 @@ pub async fn run(
         crawler::crawl(&client, &cookies, cfg, robots, &mut st).await;
     }
 
+    if st.cancelled && st.page_count == 0 {
+        bail!("cancelled before anything was saved");
+    }
     if st.page_count == 0 {
         bail!(
             "nothing crawled - check the URL, your cookies/token, and network \
@@ -287,4 +307,97 @@ pub async fn run(
 
     send(&report, Event::Finished(Ok(summary.text())));
     Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::time::Instant;
+
+    /// Answers "/robots.txt" with 404 and "/" with a page linking to `/stuck`;
+    /// anything else gets `partial` and then silence on an open connection.
+    fn stalling_site(partial: &'static str) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut open = Vec::new();
+            for mut s in listener.incoming().flatten() {
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = req.split_whitespace().nth(1).unwrap_or("").to_string();
+                let html = r#"<a href="/stuck">x</a>"#;
+                let reply = match path.as_str() {
+                    "/robots.txt" => "HTTP/1.1 404 No\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_string(),
+                    "/" => format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{html}",
+                        html.len()
+                    ),
+                    _ => partial.to_string(),
+                };
+                let _ = s.write_all(reply.as_bytes());
+                open.push(s);
+            }
+        });
+        base
+    }
+
+    fn params(url: String, out: &std::path::Path, delay: u64) -> Params {
+        Params {
+            url,
+            out: Some(out.to_path_buf()),
+            max_depth: 3,
+            max_pages: 10,
+            concurrency: 2,
+            delay,
+            user_agent: "test".into(),
+            ..Params::default()
+        }
+    }
+
+    fn out_dir(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("offline-copy-pipe-{}-{tag}", std::process::id()))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_silent_server_times_out() {
+        for partial in ["", "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\nsome"] {
+            let url = stalling_site(partial) + "/stuck";
+            let p = params(url.clone(), std::path::Path::new("unused"), 0);
+            let client = client_with(&p, CONNECT_TIMEOUT, Duration::from_millis(300)).unwrap();
+            let cookies = Arc::new(Mutex::new(Cookies::default()));
+            let get = crawler::fetch_once(&client, &cookies, &url);
+            let r = tokio::time::timeout(Duration::from_secs(5), get).await;
+            assert!(r.expect("no timeout").is_err());
+        }
+    }
+
+    /// ABORT while a request hangs, long before its timeout.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn abort_does_not_wait_for_a_stalled_request() {
+        for (delay, path) in [(0, "/"), (1, "/"), (0, "/stuck")] {
+            let out = out_dir(&format!("abort-{delay}-{}", path.len()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop2 = stop.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(700));
+                stop2.store(true, Ordering::Relaxed);
+            });
+            let run = run(params(stalling_site("") + path, &out, delay), None, stop);
+            let t = Instant::now();
+            let r = tokio::time::timeout(Duration::from_secs(5), run).await;
+            let r = r.unwrap_or_else(|_| panic!("abort ignored (delay {delay}, {path})"));
+            assert!(t.elapsed() >= Duration::from_millis(600), "finished before the abort");
+            if path == "/" {
+                let summary = r.unwrap();
+                assert!(summary.cancelled);
+                assert_eq!(summary.pages, 1);
+                assert!(out.join("index.html").exists(), "partial copy kept");
+            } else {
+                assert_eq!(r.err().unwrap().to_string(), "cancelled before anything was saved");
+            }
+            let _ = std::fs::remove_dir_all(&out);
+        }
+    }
 }
