@@ -1,4 +1,5 @@
 use regex::{Captures, Regex};
+use std::collections::HashMap;
 use url::Url;
 
 use crate::crawler::{base_href, State};
@@ -163,7 +164,14 @@ fn rewrite_css(st: &State, re: &Patterns, file: &str, base: &Url, css: &str) -> 
 pub fn rewrite_all(st: &State) -> anyhow::Result<usize> {
     let re = Patterns::new();
     let mut changed = 0;
-    for rec in &st.pages {
+    // several URLs can share one file ("/" and "/index.html"): a second pass
+    // would misread links that are already local, so only the last writer counts
+    let last: HashMap<&str, usize> =
+        st.pages.iter().enumerate().map(|(i, rec)| (rec.file.as_str(), i)).collect();
+    for (i, rec) in st.pages.iter().enumerate() {
+        if last[rec.file.as_str()] != i {
+            continue;
+        }
         let path = st.out.join(&rec.file);
         let text = match std::fs::read_to_string(&path) {
             Ok(t) => t,

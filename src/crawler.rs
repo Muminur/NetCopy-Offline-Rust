@@ -634,6 +634,7 @@ pub fn pin_entry(st: &mut State, entry_final_url: &str) -> std::io::Result<()> {
     std::fs::write(st.out.join("index.html"), &body)?;
     std::fs::remove_file(st.out.join(&rel)).ok();
     st.saved.insert(entry_final_url.to_string(), "index.html".to_string());
+    st.pages.retain(|rec| rec.file != "index.html"); // that content was just replaced
     for rec in &mut st.pages {
         if rec.final_url == entry_final_url {
             rec.file = "index.html".to_string();

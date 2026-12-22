@@ -232,3 +232,24 @@ fn robots_group_with_several_user_agents_applies() {
     let asked: Vec<String> = site.requests().into_iter().map(|r| r.target).collect();
     assert_eq!(asked, ["/robots.txt", "/", "/open/b"]);
 }
+/// "/" and "/index.html" are two URLs but one file.
+#[test]
+fn a_file_reached_through_two_urls_is_rewritten_once() {
+    for entry in ["/", "/docs/start.html"] {
+        let site = Server::start(|r| match r.target.as_str() {
+            "/" | "/index.html" => Response::html(
+                r#"<a href="/index.html">home</a> <a href="/docs/">docs</a>"#,
+            ),
+            "/docs/" => Response::html("docs"),
+            "/docs/start.html" => {
+                Response::html(r#"<a href="/">home</a> <a href="next/">next</a>"#)
+            }
+            "/docs/next/" => Response::html("next"),
+            _ => Response::not_found(),
+        });
+        let tmp = TempDir::new("twice");
+        let read = mirror(&site, entry, &[], &tmp);
+        let link = if entry == "/" { "docs/index.html" } else { "docs/next/index.html" };
+        assert_has(&read("index.html"), &[&format!(r#"href="{link}""#)]);
+    }
+}
