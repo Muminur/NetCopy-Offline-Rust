@@ -498,6 +498,28 @@ pub async fn process(
     item
 }
 
+/// Take the next URLs to fetch in parallel, never more pages than the
+/// max-pages cap still allows. Empty only when nothing is left to do.
+pub fn next_batch(st: &mut State, cfg: &Config) -> Vec<(String, u32, bool)> {
+    let cap = cfg.max_pages.max(1); // the entry page is always fetched
+    let mut pages = st.page_count;
+    let mut batch = Vec::new();
+    while batch.len() < cfg.concurrency.max(1) {
+        let Some(&(_, _, pageish)) = st.queue.front() else { break };
+        if pageish && pages >= cap {
+            if st.page_count < cap {
+                break; // wait: pages in this batch may still turn out not to be pages
+            }
+            st.queue.pop_front();
+            st.pages_skipped += 1;
+            continue;
+        }
+        pages += pageish as usize;
+        batch.extend(st.queue.pop_front());
+    }
+    batch
+}
+
 pub async fn crawl(
     client: &reqwest::Client,
     cookies: &Arc<Mutex<Cookies>>,
@@ -517,8 +539,7 @@ pub async fn crawl(
             eprintln!("stopping: round limit reached");
             break;
         }
-        let batch: Vec<(String, u32, bool)> =
-            (0..cfg.concurrency).filter_map(|_| st.queue.pop_front()).collect();
+        let batch = next_batch(st, &cfg);
         if batch.is_empty() {
             break;
         }

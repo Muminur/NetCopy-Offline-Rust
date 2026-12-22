@@ -186,8 +186,7 @@ pub async fn run(
                 st.cancelled = true;
                 break;
             }
-            let batch: Vec<(String, u32, bool)> =
-                (0..params.concurrency).filter_map(|_| st.queue.pop_front()).collect();
+            let batch = crawler::next_batch(&mut st, &cfg);
             let mut futs = Vec::with_capacity(batch.len());
             for (u, d, _p) in batch {
                 futs.push(crawler::process(&client, &cookies, &cfg, robots.as_ref(), u, d));

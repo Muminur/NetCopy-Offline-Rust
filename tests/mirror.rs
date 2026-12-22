@@ -182,3 +182,36 @@ fn rewritten_links_are_not_rewritten_again() {
         &[r#"<a href="a.html">root</a>"#, r#"<a href="docs/a.html">docs</a>"#],
     );
 }
+fn page_farm() -> Server {
+    Server::start(|r| {
+        let links: String = (0..30).map(|i| format!(r#"<a href="/p{i}.html">x</a>"#)).collect();
+        match r.target.as_str() {
+            "/robots.txt" => Response::not_found(),
+            "/pic.png" => Response::ok("image/png", "x"),
+            _ => Response::html(&format!(r#"{links}<img src="/pic.png">"#)),
+        }
+    })
+}
+
+#[test]
+fn max_pages_is_a_hard_cap() {
+    for delay in ["0", "1"] {
+        let site = page_farm();
+        let tmp = TempDir::new("cap");
+        let args = ["--max-pages", "6", "--delay", delay];
+        let read = mirror(&site, "/", &args, &tmp);
+        let pages = site.requests().iter().filter(|r| r.target.ends_with(".html")).count() + 1;
+        assert_eq!(pages, 6, "delay {delay}");
+        assert_has(&read("_offline-copy-report.txt"), &["pages: 6 (skipped 25)", "assets: 1"]);
+        // links to the skipped pages lead to the live site
+        assert_has(&read("index.html"), &[&format!(r#"href="{}/p29.html""#, site.base)]);
+    }
+}
+
+#[test]
+fn zero_concurrency_with_a_delay_still_finishes() {
+    let site = demo_site();
+    let tmp = TempDir::new("conc0");
+    let read = mirror(&site, "/", &["--concurrency", "0", "--delay", "1"], &tmp);
+    assert_has(&read("_offline-copy-report.txt"), &["pages: 3"]);
+}
