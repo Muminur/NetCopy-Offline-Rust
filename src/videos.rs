@@ -365,6 +365,8 @@ pub fn download_direct(
 }
 
 
+const PLAYLIST_REFUSED: &str =
+    "this link is a playlist or channel, not a single video - open one video and paste its link";
 /// `download_direct` with the yt-dlp command given by the caller.
 #[allow(clippy::too_many_arguments)]
 fn download_with(
@@ -436,6 +438,8 @@ fn download_with(
     cmd.args([
         "--newline",
         "--no-playlist", // a video link that also names a playlist means the video
+        "--playlist-items", // and a link to nothing but a playlist fetches nothing
+        "0",
         "--no-mtime",
         "--retries",
         "5",
@@ -455,7 +459,13 @@ fn download_with(
     cmd.arg(url);
 
     emit(format!("downloading: {url}"));
-    let outcome = run_ytdlp(&mut cmd, stop, &emit);
+    let playlist = std::cell::Cell::new(false);
+    let outcome = run_ytdlp(&mut cmd, stop, &|line: String| {
+        if line.starts_with("[download] Downloading playlist:") {
+            playlist.set(true);
+        }
+        emit(line);
+    });
     let reported = std::fs::read_to_string(&path_file).ok().and_then(|t| {
         t.lines().rev().find(|l| !l.trim().is_empty()).map(|l| PathBuf::from(l.trim_end()))
     });
@@ -465,6 +475,9 @@ fn download_with(
         Ok(None) => bail!("cancelled"),
         Err(e) => bail!("failed to start yt-dlp: {e}"),
     };
+    if playlist.get() {
+        bail!(PLAYLIST_REFUSED);
+    }
     if !status.success() {
         if last_error.is_empty() {
             bail!("yt-dlp failed ({status})");
@@ -724,6 +737,18 @@ mod tests {
         assert_eq!(finish(&run).unwrap_err().to_string(), "cancelled");
         assert_eq!(names(&dir), Vec::<String>::new());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_playlist_link_is_refused_without_downloading() {
+        for audio in [false, true] {
+            let dir = temp_dir("playlist");
+            std::fs::write(dir.join("other.mp4"), "x").unwrap();
+            let e = finish(&start_as("playlist", &dir, audio)).unwrap_err();
+            assert_eq!(e.to_string(), PLAYLIST_REFUSED);
+            assert_eq!(names(&dir), ["other.mp4"]);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     fn state_with_embeds(out: &Path, ids: &[&str]) -> State {
