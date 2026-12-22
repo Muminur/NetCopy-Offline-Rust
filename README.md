@@ -19,7 +19,7 @@ lists over a thousand supported sites.
 | **Video downloader** | Paste a link from YouTube, Vimeo or another site yt-dlp supports and save it as video (up to 1080p, or best available) or as MP3 audio (GUI only). Needs yt-dlp and ffmpeg. |
 | **Embedded videos in mirrors** | Downloads the Vimeo/YouTube embeds on mirrored pages as MP4 files and swaps each one for a local player (`--with-videos`). Needs yt-dlp and ffmpeg. |
 | **Login capture** | Opens Chrome or Edge in an isolated incognito window, you log in, and the session cookies are copied into the app for mirroring (GUI only). |
-| **Offline output** | Rewrites links to relative paths, saves the entry page as `index.html` and writes a run report next to it. |
+| **Offline output** | Rewrites links between saved files to relative paths, saves the entry page as `index.html` and writes a run report next to it. |
 
 ## Screenshots
 
@@ -62,7 +62,9 @@ yt-dlp version; if a download fails, update yt-dlp first.
 3. Choose a folder in **SAVE TO**, or leave it empty to use `downloads` in the
    folder the app was started from.
 4. Pick a **QUALITY** (see below).
-5. Press **DOWNLOAD**. When it finishes, the path of the saved file is shown.
+5. Press **DOWNLOAD**. A progress bar with the percentage and the log show how
+   far it is; **CANCEL** stops it right away. When it finishes, the path of the
+   saved file is shown.
 
 | QUALITY | What you get |
 |---|---|
@@ -71,7 +73,13 @@ yt-dlp version; if a download fails, update yt-dlp first.
 | **MP3 (audio only)** | The audio track, converted to MP3 |
 
 Files are named after the video's title. The video container (MP4, WebM, MKV)
-depends on the formats the site provides.
+depends on the formats the site provides. Existing files are not overwritten: a
+video that is already in the folder is not downloaded again and the existing
+file is shown, and an MP3 whose name is taken is saved as `Title (2).mp3`.
+
+**One video per link.** A link to a video that is part of a playlist downloads
+that video only. Links to a whole playlist or channel, and posts that hold
+several videos, are refused with a message.
 
 **Requirements.** yt-dlp and ffmpeg are separate programs and are not bundled.
 On Windows, install them with:
@@ -190,9 +198,9 @@ Then open `output\index.html` in a browser — no internet needed.
 | flag | meaning |
 |---|---|
 | `-o, --output <DIR>` | output directory (default `./offline-<host>`) |
-| `-c, --cookie "k=v; k2=v2"` | extra cookies sent on every request |
-| `-H, --header "Name: value"` | extra header, repeatable (e.g. Authorization) |
-| `--include-host <HOST>` | mirror assets from this host too, repeatable |
+| `-c, --cookie "k=v; k2=v2"` | extra cookies, sent to the site itself and to `--include-host` hosts only |
+| `-H, --header "Name: value"` | extra header, repeatable (e.g. Authorization), sent to the same hosts only |
+| `--include-host <HOST>` | treat this host as part of the site: mirror it too and send it your cookies and headers, repeatable |
 | `--include-path <SUB>` | only crawl paths containing SUB, repeatable |
 | `--exclude-path <SUB>` | skip paths containing SUB, repeatable |
 | `-m, --max-depth <N>` | max link depth for pages (default 4) |
@@ -204,7 +212,7 @@ Then open `output\index.html` in a browser — no internet needed.
 | `--max-videos <N>` | cap video downloads |
 | `--ffmpeg <PATH>` | ffmpeg for merging (auto-detected from PATH otherwise) |
 | `-u, --user-agent <UA>` | User-Agent header (default `Mozilla/5.0 (compatible; offline-copy/0.1)`) |
-| `-q, --quiet` | errors + summary only |
+| `-q, --quiet` | no progress output; prints one line if some items failed |
 
 ## How it works
 
@@ -215,9 +223,9 @@ flowchart TD
     robots -- "yes, or --ignore-robots" --> fetch
 
     subgraph crawl ["1. Crawl, in parallel batches until the queue is empty"]
-        fetch["Fetch the next URLs with cookies, following redirects"]
+        fetch["Fetch the next URLs, following redirects; each host gets only its own cookies"]
         fetch -- "ok" --> save["Save under the final URL's path"]
-        fetch -- "robots.txt block, network error, HTTP 4xx/5xx" --> fail["Record a failure"]
+        fetch -- "robots.txt block, network error, timeout, HTTP 4xx/5xx" --> fail["Record a failure"]
         save -- "HTML or CSS" --> refs["Collect links and asset references"]
         save -- "other asset" --> kept["Keep as is"]
         refs --> filter{"Allowed host and path, within limits, new?"}
@@ -227,7 +235,7 @@ flowchart TD
 
     crawl -- "no page saved" --> nothing(["Stop with an error"])
     crawl -- "queue empty" --> pin["Pin the entry page as index.html"]
-    pin --> rewrite["2. Rewrite links in HTML and CSS to relative paths"]
+    pin --> rewrite["2. Rewrite links in HTML and CSS: saved files to relative paths, the rest to the live site"]
     rewrite -- "--with-videos" --> video["3. Download embeds with yt-dlp, swap iframes for local players"]
     rewrite -- "no videos" --> report(["Write the report file and show the summary"])
     video --> report
@@ -238,26 +246,37 @@ flowchart TD
    `requested URL -> final URL`, and mirrors every same-host page and asset at
    a path matching its final URL. Extensionless pages become `<dir>/index.html`
    so relative links keep working. robots.txt is honored unless disabled.
-2. **Rewrite** — reopens every saved file and rewrites `href`/`src`/`srcset`/
-   CSS `url()` targets to relative paths. Links to pages that redirected are
-   resolved through the redirect map. External links are left untouched.
+   Cookies set by a server go back to that server (or its cookie domain) only;
+   your own cookies and headers never follow a redirect to a foreign host. A
+   server that cannot be reached within 15 seconds, or sends nothing for 60,
+   counts as a failure.
+2. **Rewrite** — reopens every saved HTML and CSS file and rewrites
+   `href`/`src`/`srcset`/CSS `url()` targets that were saved to relative paths.
+   Links to pages that redirected are resolved through the redirect map.
+   Relative links to anything that was not saved are turned into live-site URLs.
+   Absolute links to other sites are left untouched.
 3. **Videos** — with `--with-videos`, finds Vimeo/YouTube iframes, downloads
    each via yt-dlp (best quality up to 1080p, merged to MP4 with ffmpeg) and
    replaces the iframe with a local `<video controls>` element. Requires
    yt-dlp (or `python -m yt_dlp`) and ffmpeg.
 
 The entry page is always pinned to the output root as `index.html`, so the
-output folder has one obvious entry point.
+output folder has one obvious entry point. If you start from a deeper page, that
+page takes the place of the site's own home page in the copy.
 
-Pressing ABORT in the GUI stops the crawl after the current batch. The files
-saved so far are kept, but their links are not rewritten and no report file is
-written.
+Pressing ABORT in the GUI stops the crawl right away, without waiting for
+pending requests. The files saved so far are kept, but their links are not
+rewritten and no report file is written. During the video step, ABORT stops the
+current download; links are already rewritten by then and the report is written.
 
 ## Notes and limits
 
 - Only same-host links are followed (add `--include-host` for CDNs).
-- Links that 404 on the live site stay broken in the copy and are listed in
-  the summary and `_offline-copy-report.txt`.
+  `example.com` and `www.example.com` count as the same host; any other
+  subdomain needs `--include-host`.
+- Links to pages that were not saved (404, robots.txt, depth or page limits)
+  point at the live site. Failed items are listed in the summary and in
+  `_offline-copy-report.txt`.
 - Off-site links (Google Sheets, TradingView, payment pages...) remain
   absolute — they need internet when clicked.
 - Content behind expiring sessions: re-run while your session is valid.
