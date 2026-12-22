@@ -124,7 +124,7 @@ pub async fn run(
     let out = params
         .out
         .clone()
-        .unwrap_or_else(|| PathBuf::from(format!("offline-{host}")));
+        .unwrap_or_else(|| PathBuf::from(crate::mapper::sanitize_segment(&format!("offline-{host}"))));
     // fail early with a clear message instead of an OS error on create_dir_all
     if let Some(s) = &params.out {
         let s = s.to_string_lossy();
